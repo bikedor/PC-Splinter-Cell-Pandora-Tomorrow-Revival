@@ -10,3 +10,5 @@
 __pycache__/
 *.orig
 /PT-CHANGES.diff
+/local/
+/start-pt.local.bat
