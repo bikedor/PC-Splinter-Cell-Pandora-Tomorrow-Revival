@@ -21,11 +21,17 @@ const (
 	Verbose
 )
 
-type sink struct {
-	mu    sync.Mutex
-	out   io.Writer
+// output is one place the log goes to, with its own level.
+type output struct {
+	w     io.Writer
 	level Level
-	now   func() time.Time
+}
+
+type sink struct {
+	mu   sync.Mutex
+	outs []output
+	max  Level
+	now  func() time.Time
 }
 
 // Logger writes lines "2006-01-02 15:04:05.000 service: message".
@@ -36,7 +42,19 @@ type Logger struct {
 
 // New returns a logger writing to out.
 func New(out io.Writer, level Level) *Logger {
-	return &Logger{sink: &sink{out: out, level: level, now: time.Now}}
+	return &Logger{sink: &sink{outs: []output{{out, level}}, max: level, now: time.Now}}
+}
+
+// AddOutput makes the logger write to one more place, with its own level (for example
+// a log file that records everything while the console shows less). Call it before the
+// logger is shared with the services.
+func (l *Logger) AddOutput(w io.Writer, level Level) {
+	l.sink.mu.Lock()
+	defer l.sink.mu.Unlock()
+	l.sink.outs = append(l.sink.outs, output{w, level})
+	if level > l.sink.max {
+		l.sink.max = level
+	}
 }
 
 // Discard returns a logger that writes nothing.
@@ -48,10 +66,10 @@ func (l *Logger) With(prefix string) *Logger {
 }
 
 // Level returns the logger's level.
-func (l *Logger) Level() Level { return l.sink.level }
+func (l *Logger) Level() Level { return l.sink.max }
 
 // Enabled reports whether messages of the level are written.
-func (l *Logger) Enabled(level Level) bool { return level <= l.sink.level }
+func (l *Logger) Enabled(level Level) bool { return level <= l.sink.max }
 
 func (l *Logger) write(level Level, tag, format string, args []any) {
 	if !l.Enabled(level) {
@@ -73,9 +91,14 @@ func (l *Logger) write(level Level, tag, format string, args []any) {
 	}
 	b.WriteString(msg)
 	b.WriteByte('\n')
+	line := b.String()
 	l.sink.mu.Lock()
 	defer l.sink.mu.Unlock()
-	io.WriteString(l.sink.out, b.String())
+	for _, o := range l.sink.outs {
+		if level <= o.level {
+			io.WriteString(o.w, line)
+		}
+	}
 }
 
 // Errorf logs an error.

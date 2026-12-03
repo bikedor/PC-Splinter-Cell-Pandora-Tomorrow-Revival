@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,6 +51,7 @@ type options struct {
 	quiet   bool
 	verbose bool
 	version bool
+	logDir  string
 }
 
 func env(name, def string) string {
@@ -164,6 +166,7 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	noFW := fs.Bool("no-firewall-check", !eb("UBIGS_FIREWALL_CHECK", true), "skip the read-only firewall check at start [UBIGS_FIREWALL_CHECK=off]")
 	fs.BoolVar(&o.quiet, "quiet", eb("UBIGS_QUIET", false), "log warnings and errors only [UBIGS_QUIET]")
 	fs.BoolVar(&o.verbose, "verbose", eb("UBIGS_VERBOSE", false), "log every message (passwords and key data left out) [UBIGS_VERBOSE]")
+	fs.StringVar(&o.logDir, "log-dir", env("UBIGS_LOG_DIR", "logs"), "folder for the log files (a full log and an events log per run); \"off\" for none [UBIGS_LOG_DIR]")
 	fs.BoolVar(&o.version, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -202,6 +205,40 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	return o, nil
 }
 
+// openLogFiles starts the per-run log files in dir: "<stamp>-full.log" holds every message
+// (passwords and key data left out, like --verbose) whatever the console shows, and
+// "<stamp>-events.log" holds the connections, logins and lobby events only. It returns the
+// files to close. A folder that can't be written only costs the files, not the server.
+func openLogFiles(dir string, log *logx.Logger) []*os.File {
+	if dir == "" || strings.EqualFold(dir, "off") {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Warnf("log files: can't create %s: %v", dir, err)
+		return nil
+	}
+	stamp := time.Now().Format("2006-01-02_15-04-05")
+	var files []*os.File
+	for _, spec := range []struct {
+		name  string
+		level logx.Level
+	}{{"full", logx.Verbose}, {"events", logx.Normal}} {
+		path := filepath.Join(dir, stamp+"-"+spec.name+".log")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			log.Warnf("log files: can't open %s: %v", path, err)
+			continue
+		}
+		fmt.Fprintf(f, "# ubi-gs %s log started %s; args: %s\n", version, time.Now().Format(time.RFC3339), strings.Join(os.Args[1:], " "))
+		log.AddOutput(f, spec.level)
+		files = append(files, f)
+	}
+	if len(files) > 0 {
+		log.Infof("log files: %s%c%s-full.log and %s-events.log", dir, filepath.Separator, stamp, stamp)
+	}
+	return files
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	o, err := parse(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
@@ -222,6 +259,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		level = logx.Verbose
 	}
 	log := logx.New(stdout, level)
+	if files := openLogFiles(o.logDir, log); len(files) > 0 {
+		defer func() {
+			for _, f := range files {
+				f.Close()
+			}
+		}()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Infof("ubi-gs %s starting", version)

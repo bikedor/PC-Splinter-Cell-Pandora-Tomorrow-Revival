@@ -26,6 +26,20 @@ This is a fork of ubi-gs-go with Pandora Tomorrow changes. The full list is in
   room id 0, which PT uses after the match starts, to the player's current room.
 - Key exchange step 2 sends no reply unless `UBIGS_KE2_REPLY=1`.
 
+## Patch your game (needed)
+
+The game gives the ubi.com connection only 10 seconds from opening the login screen, so the
+first login fails with "Could not access Ubi.com service" before you finish typing. The script
+in `game-patches` raises that to 120 seconds (a 3-byte change, nothing else is touched):
+
+1. Install [Python](https://www.python.org/downloads/).
+2. Drag `System\shadowstrike_static_retail.exe` from your Enhanced SCPT Versus 1.4 folder onto
+   `game-patches\patch_game.bat`. It saves the untouched exe as `shadowstrike_static_retail.exe.orig`.
+3. `restore_original.bat` (drag the exe onto it) puts the original back.
+
+`python patch_game.py <exe> --motd` also applies an optional MOTD patch, only needed with older
+servers that answer the MOTD request without text.
+
 ## Build and run (Windows)
 
 1. Install [Go](https://go.dev/dl/) (1.25 or newer). Run `build.bat`.
@@ -37,6 +51,14 @@ This is a fork of ubi-gs-go with Pandora Tomorrow changes. The full list is in
 
 `tools/cdkey_ping` is a standalone UDP CD key tester. It uses `blowfish.py`, `data.py` and
 `utils.py` from the original [ubi-gs](https://github.com/michal-kapala/ubi-gs).
+
+## Logs
+
+Each run writes two files into a `logs` folder next to the exe: `<date>_<time>-full.log` has every
+message the game and server exchange (passwords and key data left out), whatever the console
+shows, and `<date>_<time>-events.log` has just connections, logins and lobby events. Change the
+folder with `--log-dir` (or `UBIGS_LOG_DIR`), or use `--log-dir off`. When you report a problem,
+send the `-full.log`.
 
 ## Credits
 

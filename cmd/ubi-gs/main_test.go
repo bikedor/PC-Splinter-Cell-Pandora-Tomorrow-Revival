@@ -71,7 +71,7 @@ func TestPortInUse(t *testing.T) {
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--bind", "127.0.0.1", "--db", ":memory:", "--gsconnect-port", strconv.Itoa(port), "--port-offset", "21000", "--no-firewall-check"}, &stdout, &stderr)
+	code := run([]string{"--bind", "127.0.0.1", "--db", ":memory:", "--gsconnect-port", strconv.Itoa(port), "--port-offset", "21000", "--no-firewall-check", "--log-dir", "off"}, &stdout, &stderr)
 	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
 	if code != 2 || len(lines) != 1 || !strings.HasPrefix(lines[0], "gsconnect can't listen on TCP port "+strconv.Itoa(port)+": another program is already using it") {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
