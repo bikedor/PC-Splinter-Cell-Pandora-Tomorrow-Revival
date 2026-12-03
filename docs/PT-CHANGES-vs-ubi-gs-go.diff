@@ -1,0 +1,321 @@
+diff -ru -x PT-CHANGES.diff -x build.bat ptlobby/ubi-gs-go/ubi-gs-go-main/internal/gsm/keyexchange.go ptserver/internal/gsm/keyexchange.go
+--- ptlobby/ubi-gs-go/ubi-gs-go-main/internal/gsm/keyexchange.go	2026-12-03 07:14:56.000000000 -0700
++++ ptserver/internal/gsm/keyexchange.go	2026-12-03 02:22:56.920281933 -0700
+@@ -4,6 +4,7 @@
+ 	"crypto/rand"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"strconv"
+ 	"sync"
+ 
+@@ -24,6 +25,9 @@
+ 	Blowfish *crypto.Blowfish
+ }
+ 
++// KeyExchange2Reply makes step 2 answer with the echoed session key (off by default, see step 2).
++var KeyExchange2Reply = os.Getenv("UBIGS_KE2_REPLY") == "1"
++
+ // KeyExchange answers KEY_EXCHANGE:
+ //   - ['1', [?, ?, game public key]] -> ['1', ['1', len, server public key]] (RSA-512, e=3);
+ //   - ['2', [?, ?, encrypted key]] -> ['2', ['1', len, new Blowfish key encrypted to the game's key]],
+@@ -69,6 +73,11 @@
+ 			return nil, err
+ 		}
+ 		s.Blowfish = bf
++		// Pandora Tomorrow logs in right after step 2 without waiting for a reply; the build that worked
++		// in game (pt-nat) sent none. UBIGS_KE2_REPLY=1 turns the echoed-key reply back on for testing.
++		if !KeyExchange2Reply {
++			return nil, nil
++		}
+ 		// Echo the same key back, encrypted to the client's public key.
+ 		out, err := crypto.EncryptPKCS1v15(rand.Reader, s.gamePub, key)
+ 		if err != nil {
+diff -ru -x PT-CHANGES.diff -x build.bat ptlobby/ubi-gs-go/ubi-gs-go-main/internal/gsm/types.go ptserver/internal/gsm/types.go
+--- ptlobby/ubi-gs-go/ubi-gs-go-main/internal/gsm/types.go	2026-10-30 04:32:54.000000000 -0700
++++ ptserver/internal/gsm/types.go	2026-12-03 02:22:34.471181118 -0700
+@@ -141,6 +141,7 @@
+ 	GROUPSZDATA            Type = 212
+ 	KEY_EXCHANGE           Type = 219
+ 	NAT                    Type = 221
++	REQUESTMOTD            Type = 222 // Pandora Tomorrow: News text (MOTD) request, data [language]
+ )
+ 
+ var typeNames = map[Type]string{
+@@ -275,6 +276,7 @@
+ 	SETGROUPSZDATA:         "SETGROUPSZDATA",
+ 	GROUPSZDATA:            "GROUPSZDATA",
+ 	KEY_EXCHANGE:           "KEY_EXCHANGE",
++	REQUESTMOTD:            "REQUESTMOTD",
+ 	NAT:                    "NAT",
+ }
+ 
+diff -ru -x PT-CHANGES.diff -x build.bat ptlobby/ubi-gs-go/ubi-gs-go-main/internal/lobby/handlers.go ptserver/internal/lobby/handlers.go
+--- ptlobby/ubi-gs-go/ubi-gs-go-main/internal/lobby/handlers.go	2026-10-30 04:32:54.000000000 -0700
++++ ptserver/internal/lobby/handlers.go	2026-12-03 02:37:56.913235572 -0700
+@@ -210,7 +210,7 @@
+ 		if !ok1 || !ok2 {
+ 			return nil, nil, bad("malformed GAME_READY")
+ 		}
+-		r := l.findRoom(id)
++		r := l.roomOf(c, id)
+ 		if r == nil {
+ 			// a success would leave the game waiting for GAME_STARTED
+ 			return nil, nil, refuse(gsm.LobbyErrGroupNotExist, "GAME_READY refused: no room %d", id)
+@@ -219,8 +219,8 @@
+ 		l.noteGame(r)
+ 		l.Log.Infof("%s started the game of room %d", c.name(), id)
+ 		return res, func() {
+-			for _, m := range l.roomMembers(id) {
+-				ip, alt := l.memberAddrs(c, m, id)
++			for _, m := range l.roomMembers(r.id) {
++				ip, alt := l.memberAddrs(c, m, r.id)
+ 				p := port
+ 				if l.Relay != nil && m != c {
+ 					p = l.relayPort(c, m, port)
+@@ -235,16 +235,16 @@
+ 		if err != nil {
+ 			return nil, nil, err
+ 		}
+-		r := l.findRoom(id)
++		r := l.roomOf(c, id)
+ 		if r == nil {
+ 			// a success would leave the game waiting for MATCH_STARTED
+ 			return nil, nil, refuse(gsm.LobbyErrGroupNotExist, "START_MATCH refused: no room %d", id)
+ 		}
+ 		res := gsm.LobbyGroup(req)
+-		m := &Match{ID: l.nextMatchID, Room: id, Values: map[string]dl.List{},
++		m := &Match{ID: l.nextMatchID, Room: r.id, Values: map[string]dl.List{},
+ 			Accounts: map[string]*accounts.Account{}, Disputed: map[string]bool{}, reports: map[string]map[*client]dl.List{}}
+ 		m.Game, _ = r.gameTitle.Str()
+-		members := l.roomMembers(id)
++		members := l.roomMembers(r.id)
+ 		for _, member := range members {
+ 			if !member.visitor {
+ 				m.Players = append(m.Players, member.username)
+@@ -264,9 +264,9 @@
+ 		l.nextMatchID++
+ 		l.matches[m.ID] = m
+ 		r.matchID = m.ID
+-		l.Log.Infof("rated match %d started in room %d", m.ID, id)
++		l.Log.Infof("rated match %d started in room %d", m.ID, r.id)
+ 		return res, func() {
+-			for _, member := range l.roomMembers(id) {
++			for _, member := range l.roomMembers(r.id) {
+ 				l.send(member, gsm.LobbyMatchStarted, dl.List{dl.S(strconv.Itoa(id)), dl.S(strconv.Itoa(m.ID))})
+ 			}
+ 		}, nil
+@@ -307,7 +307,7 @@
+ 			return nil, nil, err
+ 		}
+ 		res := gsm.LobbyGroup(req)
+-		r := l.findRoom(id)
++		r := l.roomOf(c, id)
+ 		if r == nil || r.matchID == 0 {
+ 			return res, nil, nil
+ 		}
+@@ -333,7 +333,7 @@
+ 			l.Results.MatchFinished(m)
+ 		}
+ 		return res, func() {
+-			for _, member := range l.roomMembers(id) {
++			for _, member := range l.roomMembers(r.id) {
+ 				l.send(member, gsm.LobbyFinalMatchResults, final)
+ 			}
+ 		}, nil
+@@ -382,7 +382,10 @@
+ 	}
+ 	info, err := h5.DeserializeRoomInfo(groupInfo)
+ 	if err != nil {
+-		return nil, nil, refuse(gsm.LobbyErrCreateNotAllowed, "CREATE_ROOM room info: %v", err)
++		// not a Heroes V room info (Pandora Tomorrow's is a different structure): keep it as the game
++		// sent it and pass it on unchanged (no address rewriting, so no relay for this room)
++		l.Log.Infof("room info from %s isn't a Heroes V one (%v); passing it on as is", c.name(), err)
++		info = nil
+ 	}
+ 	id := l.nextRoomID
+ 	l.nextRoomID++
+@@ -395,8 +398,10 @@
+ 		r.config |= LSMPrivate
+ 	}
+ 	// ids are -1 until the server assigns them
+-	info.GroupID = uint32(id)
+-	info.LobbySrvID = 1
++	if info != nil {
++		info.GroupID = uint32(id)
++		info.LobbySrvID = 1
++	}
+ 	l.rooms = append(l.rooms, r)
+ 	l.Log.Infof("%s created room %d", c.name(), id)
+ 	for _, m := range l.lobbyMembers(parent) {
+@@ -417,7 +422,7 @@
+ 	if !ok1 || !ok2 {
+ 		return nil, nil, bad("malformed GROUP_CONFIG_UPDATE_RES")
+ 	}
+-	r := l.findRoom(id)
++	r := l.roomOf(c, id)
+ 	if r == nil {
+ 		return nil, nil, refuse(gsm.LobbyErrGroupNotExist, "room %d not found on GROUP_CONFIG_UPDATE_RES", id)
+ 	}
+@@ -493,7 +498,7 @@
+ 	}
+ 	info, err := h5.DeserializeRoomInfo(r.groupInfo)
+ 	if err != nil {
+-		return nil, nil, bad("room %d info: %v", id, err)
++		info = nil // opaque room info (see createRoom)
+ 	}
+ 	r.info = info
+ 	l.sendRoomUpdate(r, nil)
+diff -ru -x PT-CHANGES.diff -x build.bat ptlobby/ubi-gs-go/ubi-gs-go-main/internal/lobby/lobby.go ptserver/internal/lobby/lobby.go
+--- ptlobby/ubi-gs-go/ubi-gs-go-main/internal/lobby/lobby.go	2026-10-30 04:32:54.000000000 -0700
++++ ptserver/internal/lobby/lobby.go	2026-12-03 02:37:42.173244463 -0700
+@@ -262,6 +262,15 @@
+ 	c.SendMsg(m)
+ }
+ 
++// roomOf finds the room a player's request is about. Pandora Tomorrow names its room 0 once its game has
++// started (its room info has no group id field for the server to fill in), so 0 means the player's room.
++func (l *Lobby) roomOf(c *client, id int) *room {
++	if id == 0 && c != nil {
++		return l.findRoom(c.roomID)
++	}
++	return l.findRoom(id)
++}
++
+ func (l *Lobby) findRoom(id int) *room {
+ 	if id == 0 {
+ 		return nil
+@@ -393,17 +402,17 @@
+ 	}
+ 	p, err := h5.DeserializePlayerInfo(data)
+ 	if err != nil {
+-		// not the structure we know: don't pass on what we can't check for addresses
+-		if l.Relay == nil && inRoom(subject, viewer, groupID) {
+-			return data
+-		}
+-		return []byte{}
++		// not a Heroes V player info (Pandora Tomorrow's is a different structure): pass it on unchanged
++		return data
+ 	}
+ 	return l.playerInfoFor(p, subject, viewer, groupID).Serialize()
+ }
+ 
+ // roomEntry is the subject's entry in the room info, if any.
+ func (l *Lobby) roomEntry(r *room, subject *client) *h5.PlayerInfo {
++	if r.info == nil {
++		return nil
++	}
+ 	for _, p := range r.info.PlayerInfos {
+ 		if name := string(p.Username); name == subject.username || (subject.typed != "" && name == subject.typed) {
+ 			return p
+@@ -434,6 +443,10 @@
+ 
+ // roomList is the room's data as the viewer sees it, with its group info rebuilt from the room info.
+ func (l *Lobby) roomList(r *room, viewer *client) dl.Value {
++	if r.info == nil {
++		// opaque room info: as the game sent it, with the host's address
++		return r.list(r.groupInfo, r.ip)
++	}
+ 	r.groupInfo = r.info.Serialize()
+ 	master := l.master(r)
+ 	inside := viewer != nil && viewer.roomID == r.id
+@@ -488,9 +501,8 @@
+ 	}
+ 	info, err := h5.DeserializeRoomInfo(b)
+ 	if err != nil {
+-		// not the structure we know: it can't be checked for addresses
+-		l.Log.Warnf("GAME_READY data of room %d isn't a room info (%v); not passed on with the relay on", r.id, err)
+-		return dl.B([]byte{})
++		// not a Heroes V room info: pass it on unchanged (games like Pandora Tomorrow connect directly)
++		return data
+ 	}
+ 	return dl.B(l.relayView(r, info, viewer).Serialize())
+ }
+diff -ru -x PT-CHANGES.diff -x build.bat ptlobby/ubi-gs-go/ubi-gs-go-main/internal/router/router.go ptserver/internal/router/router.go
+--- ptlobby/ubi-gs-go/ubi-gs-go-main/internal/router/router.go	2026-12-03 07:14:44.000000000 -0700
++++ ptserver/internal/router/router.go	2026-12-03 02:22:42.397741997 -0700
+@@ -5,6 +5,7 @@
+ import (
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -340,7 +341,18 @@
+ 		return res, nil, err
+ 	case gsm.LOBBY_MSG:
+ 		res, err := r.lobbyMsg(c, req)
++		if err == nil && res != nil {
++			if n, ok := req.Data.Int(0); ok && gsm.LobbyMsg(n) == gsm.LobbyLogin {
++				// Pandora Tomorrow (like Chaos Theory) doesn't ask for the lobby list: the server pushes
++				// GROUP_INFO right after the lobby LOGIN reply, and the game shows no lobby without it.
++				return res, func() { r.send(c, r.lobbyList(req)) }, nil
++			}
++		}
+ 		return res, nil, err
++	case gsm.REQUESTMOTD:
++		// GSSUCCESS [0xDE, [ubi.com news, game news]]. The game's parser needs the inner list; without it
++		// the reply is dropped and the game stops its network tick while it waits (CD key never sent).
++		return gsm.Success(req, dl.L(dl.S(gsm.Cap(MOTDUbi, 513)), dl.S(gsm.Cap(MOTDGame, 513)))), nil, nil
+ 	case gsm.KEY_EXCHANGE:
+ 		res, err := c.Session.KeyExchange(req)
+ 		return res, nil, err
+@@ -412,24 +424,43 @@
+ 		if _, ok := args.At(0); !ok {
+ 			return nil, errors.New("malformed CHANGE_REQUESTED_LOBBIES")
+ 		}
+-		capacity := r.MaxLobbyMembers
+-		if capacity <= 0 {
+-			capacity = 8
+-		}
+-		lists := make([]dl.Value, len(Lobbies))
+-		for i, l := range Lobbies {
+-			members := 0
+-			if r.LobbyMembers != nil {
+-				members = r.LobbyMembers(l.ID)
+-			}
+-			lists[i] = l.list(capacity, members)
+-		}
+-		data := dl.L(dl.S("1"), dl.S(strconv.Itoa(0x100)), dl.Strs("0"), dl.L(lists...))
+-		return gsm.LobbyReply(req, dl.List{dl.S(strconv.Itoa(int(gsm.LobbyGroupInfo))), data}), nil
++		return r.lobbyList(req), nil
+ 	}
+ 	return nil, fmt.Errorf("no request handler for %s lobby message", sub)
+ }
+ 
++// MOTDUbi and MOTDGame are the two News texts (ubi.com, game) sent for REQUESTMOTD; UBIGS_MOTD sets the game one.
++var (
++	MOTDUbi  = ""
++	MOTDGame = envOr("UBIGS_MOTD", "Welcome to the Splinter Cell Pandora Tomorrow revival server.")
++)
++
++func envOr(name, def string) string {
++	if v := os.Getenv(name); v != "" {
++		return v
++	}
++	return def
++}
++
++// lobbyList is the lobby list as GROUP_INFO: [53, ['1', '256', ['0'], [lobby, ...]]], sent with the
++// request's header (sender and receiver swapped).
++func (r *Router) lobbyList(req *gsm.Message) *gsm.Message {
++	capacity := r.MaxLobbyMembers
++	if capacity <= 0 {
++		capacity = 8
++	}
++	lists := make([]dl.Value, len(Lobbies))
++	for i, l := range Lobbies {
++		members := 0
++		if r.LobbyMembers != nil {
++			members = r.LobbyMembers(l.ID)
++		}
++		lists[i] = l.list(capacity, members)
++	}
++	data := dl.L(dl.S("1"), dl.S(strconv.Itoa(0x100)), dl.Strs("0"), dl.L(lists...))
++	return gsm.LobbyReply(req, dl.List{dl.S(strconv.Itoa(int(gsm.LobbyGroupInfo))), data})
++}
++
+ // JoinServer answers JOIN_SERVER: ['38', ['3', [server id, ip, port]]].
+ func JoinServer(req *gsm.Message, id dl.Value, ip string, port int) *gsm.Message {
+ 	return gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess),

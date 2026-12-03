@@ -1,0 +1,12 @@
+/ubi-gs
+/ubi-gs.exe
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.corrupt-*
+/ubi-gs-pt.exe
+*.exe
+__pycache__/
+*.orig
+/PT-CHANGES.diff
