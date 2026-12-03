@@ -121,25 +121,20 @@ func (r *Router) handleRouter(c *client, req *gsm.Message) (*gsm.Message, error)
 		if err != nil {
 			return nil, err
 		}
-		account, err := r.Guard.Login(c.IP, typed, password)
+		return r.login(c, req, typed, password, "logged in")
+	case gsm.NEWUSERREQUEST:
+		// Pandora Tomorrow's "Create Ubi.com Account": [game id, username, password, ...]. Accounts are
+		// made on first login anyway, so this creates the account and logs the connection in, like LOGIN.
+		// An existing name is only accepted with its own password (otherwise INVALID_PASSWORD).
+		typed, err := needStr(req.Data, 1, "user name")
 		if err != nil {
-			var le *accounts.LoginError
-			if errors.As(err, &le) {
-				r.Log.Infof("login of %s from %s refused: %s", typed, c.IP, le.Name)
-				return gsm.Fail(req, le.Reason), nil
-			}
 			return nil, err
 		}
-		// the game keeps using the typed name in its later connections
-		if err := r.Env.Accounts.BindSession(typed, c.IP, account); err != nil {
+		password, err := needStr(req.Data, 2, "password")
+		if err != nil {
 			return nil, err
 		}
-		r.mu.Lock()
-		c.account, c.username = &account, account.Name
-		r.replaceOlder(c)
-		r.mu.Unlock()
-		r.Log.Infof("%s logged in as %s from %s", typed, account.Name, c.IP)
-		return gsm.Success(req), nil
+		return r.login(c, req, typed, password, "created account and logged in")
 	case gsm.KEY_EXCHANGE:
 		res, err := c.Session.KeyExchange(req)
 		if err == nil && res == nil {
@@ -148,6 +143,29 @@ func (r *Router) handleRouter(c *client, req *gsm.Message) (*gsm.Message, error)
 		return res, err
 	}
 	return nil, unhandled(req)
+}
+
+// login checks a name and password (an unknown name is a new account) and binds the connection to it.
+func (r *Router) login(c *client, req *gsm.Message, typed, password, what string) (*gsm.Message, error) {
+	account, err := r.Guard.Login(c.IP, typed, password)
+	if err != nil {
+		var le *accounts.LoginError
+		if errors.As(err, &le) {
+			r.Log.Infof("login of %s from %s refused: %s", typed, c.IP, le.Name)
+			return gsm.Fail(req, le.Reason), nil
+		}
+		return nil, err
+	}
+	// the game keeps using the typed name in its later connections
+	if err := r.Env.Accounts.BindSession(typed, c.IP, account); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	c.account, c.username = &account, account.Name
+	r.replaceOlder(c)
+	r.mu.Unlock()
+	r.Log.Infof("%s %s as %s from %s", typed, what, account.Name, c.IP)
+	return gsm.Success(req), nil
 }
 
 // replaceOlder closes an older router connection of the same account (a crashed or stale game).
@@ -332,6 +350,9 @@ func (r *Router) handleWM(c *client, req *gsm.Message) (*gsm.Message, func(), er
 		return gsm.Success(req, v), nil, nil
 	case gsm.FRIENDLIST:
 		return gsm.Success(req), func() { r.sendFriendList(c) }, nil
+	case gsm.DISCONNECTFRIENDS:
+		// sent when the player leaves ubi.com; friends hear they went offline when the connection closes
+		return gsm.Success(req), nil, nil
 	case gsm.IGNORELIST:
 		// Pandora Tomorrow asks for the ignore list after the friend list.
 		// Empty success keeps the lobby connection up.
