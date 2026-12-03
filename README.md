@@ -1,4 +1,4 @@
-# Splinter Cell: Pandora Tomorrow (PC) online revival server
+# Splinter Cell: Pandora Tomorrow (PC) online revival server- GROK and Claude helped with this
 
 Work in progress: a community GS (Ubisoft Game Service) server for the PC online
 multiplayer of **Splinter Cell: Pandora Tomorrow** (game id `PANDORAPC2`), aimed at the
