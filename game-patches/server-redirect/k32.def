@@ -1,0 +1,16 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+LoadLibraryA@4
+GetProcAddress@8
+GetModuleHandleA@4
+GetModuleFileNameA@12
+GetSystemDirectoryA@8
+GetPrivateProfileStringA@24
+VirtualProtect@16
+CreateFileA@28
+WriteFile@20
+CloseHandle@4
+lstrcmpiA@8
+lstrlenA@4
+lstrcpynA@12
+lstrcatA@8

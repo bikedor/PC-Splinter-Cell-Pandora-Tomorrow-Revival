@@ -106,6 +106,8 @@ ubi-gs-pt.exe --host %SERVER_IP% --verbose --no-firewall-check
 
 Replace `192.168.1.100` with your server's IP. That is the only change players need. The game fetches every other service address from the `servers.ini` this server returns.
 
+**No hosts file (recommended for public servers):** instead of the hosts entry, players copy `dinput8.dll` and `server.ini` from `game-patches/server-redirect` into the game's `System` folder and put the server's IP or domain in `server.ini`. No admin rights needed. See `game-patches/server-redirect/README.md`.
+
 **For a server on the internet**, set `--host` to its public IP address instead of a LAN IP.
 
 ---
