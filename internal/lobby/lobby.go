@@ -516,84 +516,53 @@ func (l *Lobby) relayView(r *room, src *h5.RoomInfo, viewer *client) *h5.RoomInf
 	return &c
 }
 
-// ptRoomList is roomList for a Pandora Tomorrow room.
-// PT rooms are P2P: the blob's host IPs are shown only to the master (or through the relay when it's on).
+// ptRoomList is roomList for a Pandora Tomorrow room. Its room info is the host's blob as the game
+// sent it: the host is reached peer-to-peer at the addresses in it, so with the relay off it goes out
+// unchanged (r.groupInfo is kept as the host last sent it). With the relay on, everyone but the host
+// is shown relay addresses instead.
 func (l *Lobby) ptRoomList(r *room, viewer *client) dl.Value {
 	master := l.master(r)
-	isMaster := master != nil && viewer != nil && master == viewer
-
-	pi := r.ptInfo
-	switch {
-	case isMaster:
-		// master sees its own (real) addresses unchanged
-	case l.Relay != nil:
-		// rewrite to relay address for the viewer
-		pi = l.ptRelayInfo(r, r.ptInfo, viewer)
-	default:
-		// no relay: strip the IP from non-master viewers
-		stripped := *r.ptInfo
-		stripped.HostIP = [4]byte{}
-		stripped.HostPort = 0
-		pi = &stripped
+	if l.Relay == nil || r.ptInfo == nil || master == nil || master == viewer {
+		return r.list(r.groupInfo, r.ip)
 	}
-	blob := pi.Serialize()
-	r.groupInfo = blob
-
-	ip := r.ip
-	if !isMaster {
-		ip = Placeholder
-	}
-	return r.list(blob, ip)
-}
-
-// ptRelayInfo returns a copy of a PT RoomInfo with the host IPs rewritten to the relay address for
-// the viewer.  If no relay address is available yet the IPs are zeroed.
-func (l *Lobby) ptRelayInfo(r *room, src *pt.RoomInfo, viewer *client) *pt.RoomInfo {
-	out := *src // copy
-	out.HostIP = [4]byte{}
-	out.HostPort = 0
-	master := l.master(r)
-	if master != nil && viewer != nil {
-		if master == viewer {
-			return src
-		}
-		hint := netip.AddrPortFrom(netip.AddrFrom4(src.HostIP), src.HostPort)
-		if a, ok := l.Relay.PeerAddr(master.IP, hint, viewer.IP); ok {
-			out.HostIP = a.Addr().As4()
-			out.HostPort = a.Port()
+	ip := Placeholder
+	if viewer != nil {
+		if a, ok := l.Relay.PeerAddr(master.IP, r.ptInfo.Addr(), viewer.IP); ok {
+			ip = a.Addr().String()
 		}
 	}
-	return &out
+	return r.list(l.ptRelayBlob(r, r.ptInfo, viewer), ip)
 }
 
-// ptRelayBlob rewrites the PT blob's host IPs to the relay address for the viewer (used in gameData).
-func (l *Lobby) ptRelayBlob(r *room, pi *pt.RoomInfo, viewer *client) []byte {
-	return l.ptRelayInfo(r, pi, viewer).Serialize()
+// ptRelayBlob is a PT room info as the viewer sees it with the relay on: the host's address, both copies
+// of it, is the relay address standing for the host (zeroed if the host has none yet). The room's own
+// info is left as it is.
+func (l *Lobby) ptRelayBlob(r *room, src *pt.RoomInfo, viewer *client) []byte {
+	out := *src
+	out.ClearAddr()
+	if master := l.master(r); master != nil && viewer != nil {
+		if a, ok := l.Relay.PeerAddr(master.IP, src.Addr(), viewer.IP); ok {
+			out.SetAddr(a)
+		}
+	}
+	return out.Serialize()
 }
 
 // gameData is GAME_STARTED's data for a viewer: the host's room info, with relay addresses when the
 // relay is on (the game puts its own private address in it).
 func (l *Lobby) gameData(r *room, data dl.Value, viewer *client) dl.Value {
 	b, ok := data.Bin()
-	if !ok || len(b) == 0 {
+	if l.Relay == nil || !ok || len(b) == 0 {
 		return data
 	}
-	// PT rooms: rewrite the blob's host IPs to the relay address for the viewer.
-	if r.ptInfo != nil && l.Relay != nil {
-		if pi, err := pt.DeserializeRoomInfo(b); err == nil {
-			return dl.B(l.ptRelayBlob(r, pi, viewer))
-		}
-		return data
+	if info, err := h5.DeserializeRoomInfo(b); err == nil {
+		return dl.B(l.relayView(r, info, viewer).Serialize())
 	}
-	if l.Relay == nil {
-		return data
+	if info, err := pt.DeserializeRoomInfo(b); err == nil {
+		return dl.B(l.ptRelayBlob(r, info, viewer))
 	}
-	info, err := h5.DeserializeRoomInfo(b)
-	if err != nil {
-		// not a Heroes V room info: pass it on unchanged
-		return data
-	}
-	return dl.B(l.relayView(r, info, viewer).Serialize())
+	// neither a Heroes V nor a Pandora Tomorrow room info: pass it on unchanged
+	return data
 }
 
 // memberInfo is the subject's entry in a GROUP_INFO member list (`MemberJoined` struct).

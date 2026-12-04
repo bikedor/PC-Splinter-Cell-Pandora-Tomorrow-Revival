@@ -397,7 +397,8 @@ func (l *Lobby) createRoom(c *client, req *gsm.Message, args dl.List) (*gsm.Mess
 		// not a Heroes V room info — try Pandora Tomorrow's fixed-size 160-byte format
 		if pi, ptErr := pt.DeserializeRoomInfo(groupInfo); ptErr == nil {
 			ptInfo = pi
-			l.Log.Infof("room info from %s is PT format: map=%s host=%s", c.name(), pi.MapName(), pi.Addr())
+			l.Log.Infof("room info from %s is PT format: map=%s private=%s:%d public=%s:%d", c.name(), pi.MapName(),
+				netip.AddrFrom4(pi.LocalIP), pi.LocalPort, netip.AddrFrom4(pi.PublicIP), pi.PublicPort)
 		} else {
 			l.Log.Infof("room info from %s isn't a Heroes V one (%v); passing it on as is", c.name(), err)
 		}
@@ -513,9 +514,15 @@ func (l *Lobby) configUpdate(c *client, req *gsm.Message, args dl.List) (*gsm.Me
 	}
 	info, err := h5.DeserializeRoomInfo(r.groupInfo)
 	if err != nil {
-		info = nil // opaque room info (see createRoom)
+		info = nil // not a Heroes V one (see createRoom)
 	}
 	r.info = info
+	r.ptInfo = nil
+	if info == nil {
+		if pi, perr := pt.DeserializeRoomInfo(r.groupInfo); perr == nil {
+			r.ptInfo = pi
+		}
+	}
 	l.sendRoomUpdate(r, nil)
 	return gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess),
 		dl.L(dl.S(strconv.Itoa(int(gsm.LobbyGroupConfigUpdateRes))), dl.Strs(strconv.Itoa(id)))}), nil, nil

@@ -66,27 +66,69 @@ func TestRewriteIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeserializeRoomInfo: %v", err)
 	}
-	// Rewrite to relay address 10.0.0.1:9001
-	r.HostIP = [4]byte{10, 0, 0, 1}
-	r.HostPort = 9001
+	r.SetAddr(netip.MustParseAddrPort("10.0.0.1:9001"))
 	out := r.Serialize()
 	r2, err := DeserializeRoomInfo(out)
 	if err != nil {
 		t.Fatalf("re-deserialize after rewrite: %v", err)
 	}
 	want := netip.MustParseAddrPort("10.0.0.1:9001")
-	if r2.Addr() != want {
-		t.Errorf("after rewrite: got %v, want %v", r2.Addr(), want)
+	if r2.Addr() != want || r2.LocalIP != r2.PublicIP || r2.LocalPort != 9001 || r2.PublicPort != 9001 {
+		t.Errorf("after rewrite: got %v (local %v:%d, public %v:%d)", r2.Addr(), r2.LocalIP, r2.LocalPort, r2.PublicIP, r2.PublicPort)
 	}
-	// Map info should be unchanged
-	if r2.MapID() != "WAR06" {
-		t.Errorf("MapID after rewrite: %q", r2.MapID())
+	if r2.MapID() != "WAR06" || r2.MapName() != "Warehouse" {
+		t.Errorf("map changed: %q %q", r2.MapID(), r2.MapName())
 	}
-	// IP strings should be rewritten
-	if nullStr(out[96:112]) != "10.0.0.1" {
-		t.Errorf("ip_str1 after rewrite: %q", nullStr(out[96:112]))
+	if nullStr(out[96:112]) != "10.0.0.1" || nullStr(out[120:136]) != "10.0.0.1" {
+		t.Errorf("ip strings: %q %q", nullStr(out[96:112]), nullStr(out[120:136]))
 	}
-	if nullStr(out[120:136]) != "10.0.0.1" {
-		t.Errorf("ip_str2 after rewrite: %q", nullStr(out[120:136]))
+	// only the two address entries differ: every other byte (map, game options, the 0x3f at 143) stays
+	for i := range out {
+		if (i >= 96 && i < 118) || (i >= 120 && i < 142) {
+			continue
+		}
+		if out[i] != capturedBlob[i] {
+			t.Errorf("byte %d changed: 0x%02x -> 0x%02x", i, capturedBlob[i], out[i])
+		}
+	}
+}
+
+// A host with a real public address: the private copy and the public copy differ, and each is kept.
+func TestDistinctAddresses(t *testing.T) {
+	r, _ := DeserializeRoomInfo(capturedBlob)
+	r.PublicIP = [4]byte{203, 0, 113, 9}
+	r.PublicPort = 40001
+	r2, err := DeserializeRoomInfo(r.Serialize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := netip.AddrPortFrom(netip.AddrFrom4(r2.LocalIP), r2.LocalPort); got != netip.MustParseAddrPort("192.168.1.113:8888") {
+		t.Errorf("local: %v", got)
+	}
+	if r2.Addr() != netip.MustParseAddrPort("203.0.113.9:40001") {
+		t.Errorf("public: %v", r2.Addr())
+	}
+}
+
+func TestClearAddr(t *testing.T) {
+	r, _ := DeserializeRoomInfo(capturedBlob)
+	r.ClearAddr()
+	out := r.Serialize()
+	for _, i := range []int{96, 97, 112, 113, 114, 115, 116, 117, 120, 121, 136, 137, 138, 139, 140, 141} {
+		if out[i] != 0 {
+			t.Errorf("byte %d not cleared: 0x%02x", i, out[i])
+		}
+	}
+	if _, err := DeserializeRoomInfo(out); err == nil {
+		t.Error("a blob with no address should not read")
+	}
+}
+
+func TestWrongSize(t *testing.T) {
+	if _, err := DeserializeRoomInfo(capturedBlob[:159]); err == nil {
+		t.Error("159 bytes accepted")
+	}
+	if _, err := DeserializeRoomInfo(append(append([]byte{}, capturedBlob...), 0)); err == nil {
+		t.Error("161 bytes accepted")
 	}
 }
