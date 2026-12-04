@@ -23,6 +23,7 @@ import (
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/h5"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/logx"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/netsrv"
+	"github.com/DigitalCyberSoft/ubi-gs-go/internal/pt"
 )
 
 // MemberNameSize is the game's buffer for a member name, terminator included (0x004242d0, 0x00424f00).
@@ -106,6 +107,8 @@ type Lobby struct {
 	Results Results // nil: results are only relayed
 	// Left is told a player address that has no lobby connection left (the relay frees its ports).
 	Left func(ip string)
+	// RoomChanged, if set, is told (on its own goroutine) that a player joined or left a room.
+	RoomChanged func(name string)
 	// MaxRooms is the most rooms open at once; a CREATE_ROOM beyond it is refused.
 	MaxRooms int
 
@@ -265,8 +268,13 @@ func (l *Lobby) send(c *client, sub gsm.LobbyMsg, data dl.List) {
 // roomOf finds the room a player's request is about. Pandora Tomorrow names its room 0 once its game has
 // started (its room info has no group id field for the server to fill in), so 0 means the player's room.
 func (l *Lobby) roomOf(c *client, id int) *room {
-	if id == 0 && c != nil {
-		return l.findRoom(c.roomID)
+	// Pandora Tomorrow names its room 0 once the game has started, and a player who hosts after joining
+	// someone else's room can still send that older room's id; these messages are always about the
+	// player's own current room.
+	if c != nil && c.roomID != 0 {
+		if r := l.findRoom(c.roomID); r != nil {
+			return r
+		}
 	}
 	return l.findRoom(id)
 }
@@ -288,6 +296,19 @@ func (l *Lobby) Members(lobbyID int) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.lobbyMembers(lobbyID))
+}
+
+// PlayerGroup is where a player is: its lobby and room (0 when not in one); ok is false when the player
+// isn't connected to the lobby service.
+func (l *Lobby) PlayerGroup(name string) (lobbyID, roomID int, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.clients {
+		if strings.EqualFold(c.username, name) || strings.EqualFold(c.typed, name) {
+			return c.lobbyID, c.roomID, true
+		}
+	}
+	return 0, 0, false
 }
 
 // lobbyMembers are the clients in the lobby, the ones in its rooms included.
@@ -443,6 +464,9 @@ func (l *Lobby) master(r *room) *client {
 
 // roomList is the room's data as the viewer sees it, with its group info rebuilt from the room info.
 func (l *Lobby) roomList(r *room, viewer *client) dl.Value {
+	if r.ptInfo != nil {
+		return l.ptRoomList(r, viewer)
+	}
 	if r.info == nil {
 		// opaque room info: as the game sent it, with the host's address
 		return r.list(r.groupInfo, r.ip)
@@ -492,16 +516,81 @@ func (l *Lobby) relayView(r *room, src *h5.RoomInfo, viewer *client) *h5.RoomInf
 	return &c
 }
 
+// ptRoomList is roomList for a Pandora Tomorrow room.
+// PT rooms are P2P: the blob's host IPs are shown only to the master (or through the relay when it's on).
+func (l *Lobby) ptRoomList(r *room, viewer *client) dl.Value {
+	master := l.master(r)
+	isMaster := master != nil && viewer != nil && master == viewer
+
+	pi := r.ptInfo
+	switch {
+	case isMaster:
+		// master sees its own (real) addresses unchanged
+	case l.Relay != nil:
+		// rewrite to relay address for the viewer
+		pi = l.ptRelayInfo(r, r.ptInfo, viewer)
+	default:
+		// no relay: strip the IP from non-master viewers
+		stripped := *r.ptInfo
+		stripped.HostIP = [4]byte{}
+		stripped.HostPort = 0
+		pi = &stripped
+	}
+	blob := pi.Serialize()
+	r.groupInfo = blob
+
+	ip := r.ip
+	if !isMaster {
+		ip = Placeholder
+	}
+	return r.list(blob, ip)
+}
+
+// ptRelayInfo returns a copy of a PT RoomInfo with the host IPs rewritten to the relay address for
+// the viewer.  If no relay address is available yet the IPs are zeroed.
+func (l *Lobby) ptRelayInfo(r *room, src *pt.RoomInfo, viewer *client) *pt.RoomInfo {
+	out := *src // copy
+	out.HostIP = [4]byte{}
+	out.HostPort = 0
+	master := l.master(r)
+	if master != nil && viewer != nil {
+		if master == viewer {
+			return src
+		}
+		hint := netip.AddrPortFrom(netip.AddrFrom4(src.HostIP), src.HostPort)
+		if a, ok := l.Relay.PeerAddr(master.IP, hint, viewer.IP); ok {
+			out.HostIP = a.Addr().As4()
+			out.HostPort = a.Port()
+		}
+	}
+	return &out
+}
+
+// ptRelayBlob rewrites the PT blob's host IPs to the relay address for the viewer (used in gameData).
+func (l *Lobby) ptRelayBlob(r *room, pi *pt.RoomInfo, viewer *client) []byte {
+	return l.ptRelayInfo(r, pi, viewer).Serialize()
+}
+
 // gameData is GAME_STARTED's data for a viewer: the host's room info, with relay addresses when the
 // relay is on (the game puts its own private address in it).
 func (l *Lobby) gameData(r *room, data dl.Value, viewer *client) dl.Value {
 	b, ok := data.Bin()
-	if l.Relay == nil || !ok || len(b) == 0 {
+	if !ok || len(b) == 0 {
+		return data
+	}
+	// PT rooms: rewrite the blob's host IPs to the relay address for the viewer.
+	if r.ptInfo != nil && l.Relay != nil {
+		if pi, err := pt.DeserializeRoomInfo(b); err == nil {
+			return dl.B(l.ptRelayBlob(r, pi, viewer))
+		}
+		return data
+	}
+	if l.Relay == nil {
 		return data
 	}
 	info, err := h5.DeserializeRoomInfo(b)
 	if err != nil {
-		// not a Heroes V room info: pass it on unchanged (games like Pandora Tomorrow connect directly)
+		// not a Heroes V room info: pass it on unchanged
 		return data
 	}
 	return dl.B(l.relayView(r, info, viewer).Serialize())
@@ -599,9 +688,19 @@ func (l *Lobby) joinRoomMembers(c *client, r *room) {
 	l.sendRoomUpdate(r, c)
 }
 
+// roomChanged tells RoomChanged that the client joined or left a room.
+func (l *Lobby) roomChanged(c *client) {
+	if l.RoomChanged != nil && c.username != "" {
+		go l.RoomChanged(c.username)
+	}
+}
+
 // leaveRoom removes the client from its room; the room goes away with its master or last player.
 func (l *Lobby) leaveRoom(c *client) {
 	r := l.findRoom(c.roomID)
+	if c.roomID != 0 {
+		l.roomChanged(c)
+	}
 	c.roomID = 0
 	if r == nil {
 		return
@@ -632,6 +731,7 @@ func (l *Lobby) closeRoom(r *room, remaining []*client) {
 	}
 	for _, m := range remaining {
 		m.roomID = 0
+		l.roomChanged(m)
 	}
 	for _, m := range l.lobbyMembers(r.parentID) {
 		l.send(m, gsm.LobbyGroupRemove, dl.List{dl.S(strconv.Itoa(r.id))})

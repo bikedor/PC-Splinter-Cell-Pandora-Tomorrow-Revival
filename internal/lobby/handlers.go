@@ -8,6 +8,7 @@ import (
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/dl"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/gsm"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/h5"
+	"github.com/DigitalCyberSoft/ubi-gs-go/internal/pt"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/router"
 )
 
@@ -121,7 +122,16 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 		res := gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess), dl.L(dl.S(strconv.Itoa(int(sub))), dl.L(args[0]))})
 		l.sendMemberJoin(c, id, l.lobbyMembers(id))
 		l.Log.Infof("%s joined lobby %d", c.name(), id)
-		return res, nil, nil
+		// Pandora Tomorrow never asks for the rooms: it only learns of a room from NEW_GROUP, so a player
+		// who enters a lobby gets one for every room already open in it (like a creation they saw live).
+		return res, func() {
+			for _, r := range l.rooms {
+				if r.parentID == id {
+					lst, _ := l.roomList(r, c).List()
+					l.send(c, gsm.LobbyNewGroup, lst)
+				}
+			}
+		}, nil
 
 	case gsm.LobbyJoinRoom:
 		// [group id, password, flags, visitor, gs version]
@@ -149,6 +159,7 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 			l.leaveRoom(c)
 		}
 		c.roomID = id
+		l.roomChanged(c)
 		c.visitor = visitor == "1"
 		if c.visitor {
 			r.nbVisitors++
@@ -381,18 +392,22 @@ func (l *Lobby) createRoom(c *client, req *gsm.Message, args dl.List) (*gsm.Mess
 		return nil, nil, refuse(gsm.LobbyErrCreateNotAllowed, "CREATE_ROOM refused: %d rooms are open", len(l.rooms))
 	}
 	info, err := h5.DeserializeRoomInfo(groupInfo)
+	var ptInfo *pt.RoomInfo
 	if err != nil {
-		// not a Heroes V room info (Pandora Tomorrow's is a different structure): keep it as the game
-		// sent it and pass it on unchanged (no address rewriting, so no relay for this room)
-		l.Log.Infof("room info from %s isn't a Heroes V one (%v); passing it on as is", c.name(), err)
-		info = nil
+		// not a Heroes V room info — try Pandora Tomorrow's fixed-size 160-byte format
+		if pi, ptErr := pt.DeserializeRoomInfo(groupInfo); ptErr == nil {
+			ptInfo = pi
+			l.Log.Infof("room info from %s is PT format: map=%s host=%s", c.name(), pi.MapName(), pi.Addr())
+		} else {
+			l.Log.Infof("room info from %s isn't a Heroes V one (%v); passing it on as is", c.name(), err)
+		}
 	}
 	id := l.nextRoomID
 	l.nextRoomID++
 	r := &room{
 		id: id, parentID: parent, name: args[1], gameTitle: args[2], eventID: event, maxPlayers: maxPlayers,
 		maxVisitors: maxVisitors, groupInfo: groupInfo, password: args[7], gameVersion: args[8], gsVersion: args[9],
-		altInfo: args[10], master: c.username, ip: c.IP, creator: c, config: LSMAllInfo, info: info,
+		altInfo: args[10], master: c.username, ip: c.IP, creator: c, config: LSMAllInfo, info: info, ptInfo: ptInfo,
 	}
 	if pw, ok := r.password.Str(); !ok || pw != "" {
 		r.config |= LSMPrivate

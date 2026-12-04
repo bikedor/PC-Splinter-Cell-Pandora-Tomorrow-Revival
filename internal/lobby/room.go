@@ -6,6 +6,7 @@ import (
 
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/dl"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/h5"
+	"github.com/DigitalCyberSoft/ubi-gs-go/internal/pt"
 )
 
 // Lobby service masks (group config flags).
@@ -59,6 +60,8 @@ type room struct {
 	creator *client
 	config  int
 	info    *h5.RoomInfo
+	// ptInfo is non-nil when this is a Pandora Tomorrow room (uses a different blob format from Heroes V)
+	ptInfo *pt.RoomInfo
 	// matchID is the rated match being played, 0 for none
 	matchID int
 	// left are the names of the players who left the room lately (the host announces them), and when
