@@ -21,6 +21,12 @@ import (
 // ClientTimeout is how long a silent client is kept (the game gives up after 120 s).
 const ClientTimeout = 150 * time.Second
 
+// RetiredTimeout is how long the ping id of a closed connection stays valid. Pandora Tomorrow closes its
+// NAT connection (FIN) when it leaves a game, keeps pinging with the id it was given, and on its next
+// connection from the same socket pings with the old id still (second LAN test: dorian's and
+// linebacker's pings went unknown for the rest of the session once their first connection closed).
+const RetiredTimeout = 30 * time.Minute
+
 // tick is how often silent clients are looked for.
 const tick = 10 * time.Second
 
@@ -63,6 +69,14 @@ type Server struct {
 
 	mu      sync.Mutex
 	clients []*Client
+	retired map[netip.AddrPort]*retiredID // by the closed connection's address
+}
+
+// retiredID is the ping id of a closed connection.
+type retiredID struct {
+	pingID uint32
+	public netip.AddrPort
+	until  time.Time
 }
 
 // Packet is a datagram to send.
@@ -89,13 +103,35 @@ func (s *Server) findPing(id uint32) *Client {
 	return nil
 }
 
-func (s *Server) remove(c *Client) {
+func (s *Server) remove(c *Client, now time.Time) {
+	s.retire(c, now)
 	for i, o := range s.clients {
 		if o == c {
 			s.clients = append(s.clients[:i], s.clients[i+1:]...)
 			return
 		}
 	}
+}
+
+// retire keeps a closing client's ping id for RetiredTimeout. s.mu is held.
+func (s *Server) retire(c *Client, now time.Time) {
+	if c.pingID == 0 {
+		return
+	}
+	if s.retired == nil {
+		s.retired = map[netip.AddrPort]*retiredID{}
+	}
+	s.retired[c.Addr] = &retiredID{pingID: c.pingID, public: c.Public, until: now.Add(RetiredTimeout)}
+}
+
+// retiredPing is the retired id a ping carries, if any. s.mu is held.
+func (s *Server) retiredPing(id uint32, now time.Time) *retiredID {
+	for _, r := range s.retired {
+		if r.pingID == id && now.Before(r.until) {
+			return r
+		}
+	}
+	return nil
 }
 
 // newPingID returns a random nonzero id no other client uses. s.mu is held.
@@ -110,6 +146,9 @@ func (s *Server) newPingID() uint32 {
 		used := false
 		for _, c := range s.clients {
 			used = used || c.pingID == id
+		}
+		for _, r := range s.retired {
+			used = used || r.pingID == id
 		}
 		if !used {
 			return id
@@ -162,7 +201,20 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 	}
 	c := s.findPing(binary.BigEndian.Uint32(data))
 	if c == nil {
-		s.Log.Debugf("unknown ping id %x from %s", data, from)
+		r := s.retiredPing(binary.BigEndian.Uint32(data), now)
+		if r == nil {
+			s.Log.Debugf("unknown ping id %x from %s", data, from)
+			return nil, nil
+		}
+		// a game whose connection closed still pings: nothing to answer over, but its relay port stays
+		r.until = now.Add(RetiredTimeout)
+		if s.Relay != nil {
+			if r.public.IsValid() && r.public != from {
+				s.Relay.Release(r.public)
+			}
+			s.Relay.Observed(from)
+		}
+		r.public = from
 		return nil, nil
 	}
 	c.lastSeen = now
@@ -208,7 +260,7 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 	s.Log.Debugf("<- %s SRP %s %v", from, srp.FlagNames(seg.Header.Flags&^srp.FlagID), seg.Msg)
 	// a new connection from a known address (e.g. the game restarted) starts over
 	if c != nil && seg.Header.Has(srp.FlagSYN) {
-		s.remove(c)
+		s.remove(c, now)
 		c = nil
 	}
 	if c == nil && !seg.Header.Has(srp.FlagFIN) {
@@ -236,7 +288,13 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 		c.natReq = seg.Msg
 		c.pending = true
 		if c.pingID == 0 {
-			c.pingID = s.newPingID()
+			// the game pings with the id its last connection from this socket got
+			if r := s.retired[c.Addr]; r != nil && now.Before(r.until) {
+				c.pingID, c.Public = r.pingID, r.public
+				delete(s.retired, c.Addr)
+			} else {
+				c.pingID = s.newPingID()
+			}
 		}
 		msg, err := natReply(c.natReq, msgPortID, c.pingID, s.Port)
 		if err != nil {
@@ -245,7 +303,7 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 		out = append(out, Packet{c.srp.Respond(seg, msg), from})
 	}
 	if seg.Header.Has(srp.FlagFIN) && c != nil {
-		s.remove(c)
+		s.remove(c, now)
 		s.Log.Debugf("removed client %s", from)
 	}
 	return out, nil
@@ -255,9 +313,15 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 func (s *Server) RemoveSilent(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for a, r := range s.retired {
+		if !now.Before(r.until) {
+			delete(s.retired, a)
+		}
+	}
 	kept := s.clients[:0]
 	for _, c := range s.clients {
 		if now.Sub(c.lastSeen) > ClientTimeout {
+			s.retire(c, now)
 			s.Log.Debugf("expired client %s", c.Addr)
 			continue
 		}

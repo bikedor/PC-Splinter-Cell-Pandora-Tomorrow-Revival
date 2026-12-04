@@ -130,12 +130,47 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
+// A SYN from a known address starts the connection over, and keeps its ping id: Pandora Tomorrow pings
+// with the id its first connection from the socket got.
 func TestReconnect(t *testing.T) {
 	s := newServer()
-	old := connect(t, s, time.Unix(0, 0))
-	again := connect(t, s, time.Unix(10, 0))
-	if s.Clients() != 1 || old == again || s.clients[0].srp.SegmentID != 2 {
-		t.Fatal("a SYN from a known address must start over")
+	old := connect(t, s, time.Now())
+	again := connect(t, s, time.Now())
+	if s.Clients() != 1 || old != again || s.clients[0].srp.SegmentID != 2 {
+		t.Fatal("a SYN from a known address must start over with the same ping id")
+	}
+}
+
+// After a FIN the game keeps pinging with its id: the pings keep its relay port, and its next connection
+// from the same socket gets the id back.
+func TestClosedConnectionKeepsPingID(t *testing.T) {
+	s := newServer()
+	r := portsRelay{}
+	s.Relay = r
+	id := connect(t, s, time.Now())
+	s.HandlePacket(ping(id), gamePort, time.Now())
+	s.remove(s.clients[0], time.Now()) // the game's FIN
+	if s.Clients() != 0 {
+		t.Fatal("not removed")
+	}
+	delete(r, gamePort)
+	if out, _ := s.HandlePacket(ping(id), gamePort, time.Now()); len(out) != 0 {
+		t.Fatal("a ping with no connection answered")
+	}
+	if !r[gamePort] {
+		t.Fatal("a ping after the FIN did not keep the relay port")
+	}
+	if again := connect(t, s, time.Now()); again != id {
+		t.Fatalf("new connection got id %x, the game pings with %x", again, id)
+	}
+	if out, _ := s.HandlePacket(ping(id), gamePort, time.Now()); len(out) != 1 || len(out[0].Data) == srp.HeaderSize {
+		t.Fatal("no address for the reconnected game")
+	}
+	// long closed: the id is gone
+	s.remove(s.clients[0], time.Now())
+	s.RemoveSilent(time.Now().Add(RetiredTimeout + time.Minute))
+	if s.retiredPing(id, time.Now().Add(RetiredTimeout+time.Minute)) != nil || len(s.retired) != 0 {
+		t.Fatal("a retired id outlived its timeout")
 	}
 }
 

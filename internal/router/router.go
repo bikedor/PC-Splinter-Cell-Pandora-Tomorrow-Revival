@@ -572,15 +572,22 @@ func (r *Router) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, error) {
 		}
 		return r.lobbyList(req), nil
 	case gsm.LobbyPlayerGroupGet:
-		// [name]: where a friend is (asked after ADDFRIEND and for Join Friend). Answered like the Chaos
-		// Theory server: ['106', [name, [1, lobby], [lobby, room]]] without the result wrapper, or a refusal
-		// when the player isn't in a room. Without an answer the connection used to be dropped.
+		// [name]: where a friend is (asked after ADDFRIEND, for Join Friend and before an invite). Answered
+		// like the Chaos Theory server: ['106', [name, [1, lobby], [lobby, room]...]] without the result
+		// wrapper. The game (LB_PLAYERGROUPGET, FUN_10b47830 in shadowstrike_static_retail-2.exe) reads the
+		// name, skips the second item, and hands each [lobby, room] pair after it to the game, then a
+		// final (0, 0). A friend in a lobby but in no room is answered with no pairs: a refusal there made
+		// Pandora Tomorrow draw an online friend offline and drop the invite (second LAN test). Only a
+		// player in no lobby at all is refused.
 		name, _ := args.Str(0)
 		if r.PlayerGroup != nil {
-			if lobbyID, roomID, ok := r.PlayerGroup(name); ok && roomID != 0 {
+			if lobbyID, roomID, ok := r.PlayerGroup(name); ok && lobbyID != 0 {
 				lb := strconv.Itoa(lobbyID)
-				return gsm.Reply(req, gsm.LOBBY_MSG, dl.List{dl.S(strconv.Itoa(int(sub))),
-					dl.L(dl.S(name), dl.Strs("1", lb), dl.Strs(lb, strconv.Itoa(roomID)))}), nil
+				data := dl.List{dl.S(name), dl.Strs("1", lb)}
+				if roomID != 0 {
+					data = append(data, dl.Strs(lb, strconv.Itoa(roomID)))
+				}
+				return gsm.Reply(req, gsm.LOBBY_MSG, dl.List{dl.S(strconv.Itoa(int(sub))), dl.L(data...)}), nil
 			}
 		}
 		return gsm.LobbyFail(req, gsm.LobbyErrGroupNotExist, name), nil
