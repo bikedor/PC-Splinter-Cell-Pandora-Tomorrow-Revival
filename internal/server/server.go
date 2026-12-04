@@ -208,6 +208,8 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 		s.lobby.MaxRooms = cfg.MaxRooms
 	}
 	rt.LobbyMembers, rt.MaxLobbyMembers = s.lobby.Members, cfg.MaxConns
+	rt.PlayerGroup = s.lobby.PlayerGroup
+	s.lobby.RoomChanged = rt.RefreshFriend
 	chat := irc.New(log.With("irc"), cfg.SocketTimeout)
 	chat.Allowed = rt.LoggedIn
 	chat.Announces = s.lobby.Announces

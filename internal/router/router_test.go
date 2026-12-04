@@ -153,7 +153,7 @@ func TestFriends(t *testing.T) {
 	bob := waitModule(t, s, "127.0.0.3", "bob")
 	bob.Send(gsm.LOGINFRIENDS, gsm.U32(0), gsm.U32(0))
 	got = friendNotices(alice.All(300 * time.Millisecond))
-	if len(got) != 1 || got[0] != "UPDATEFRIEND ['bob', b'\\x00\\x00\\x00\\x00', '', b'\\x00\\x00\\x00\\x00', b'\\x00\\x00\\x00\\x00', '']" {
+	if len(got) != 1 || got[0] != "UPDATEFRIEND ['bob', b'\\x02\\x00\\x00\\x00', '', b'\\x00\\x00\\x00\\x00', b'\\x00\\x00\\x00\\x00', 'PANDORAPC2']" {
 		t.Fatalf("bob online: %q", got)
 	}
 	alice.Send(gsm.FRIENDLIST)

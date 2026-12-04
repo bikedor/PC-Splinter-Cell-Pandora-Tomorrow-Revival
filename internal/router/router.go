@@ -3,6 +3,7 @@
 package router
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,8 @@ type Router struct {
 	// MaxLobbyMembers is the most players the lobby list says a lobby takes (8 if unset): as many players
 	// as that may read as a full channel, so it is the lobby service's real cap.
 	MaxLobbyMembers int
+	// PlayerGroup, if set, says which lobby and room a player is in (PLAYER_GROUP_GET).
+	PlayerGroup func(name string) (lobbyID, roomID int, ok bool)
 
 	mu     sync.Mutex
 	logins map[*client]struct{} // router connections
@@ -61,6 +64,8 @@ type client struct {
 	account *accounts.Account
 	// username is the account name, or the typed name without a session
 	username string
+	// game is the game id the player sent at the lobby login (PANDORAPC2), shown to its friends
+	game string
 }
 
 // New returns a router.
@@ -195,6 +200,80 @@ func (r *Router) LoggedIn(name, ip string) bool {
 }
 
 // online reports whether the account has a wait module connection. r.mu is held.
+// friendStatus is what a player's friends are told about it: offline, online, or in a room (joinable),
+// and the game id it plays. r.mu is held.
+func (r *Router) friendStatus(a accounts.Account) (uint32, string) {
+	for c := range r.wm {
+		if c.account == nil || c.account.ID != a.ID {
+			continue
+		}
+		game := c.game
+		if game == "" {
+			game = DefaultGameID
+		}
+		if r.PlayerGroup != nil {
+			if _, room, ok := r.PlayerGroup(a.Name); ok && room != 0 {
+				return gsm.FriendJoinable, game
+			}
+		}
+		return gsm.FriendOnline, game
+	}
+	return gsm.FriendOffline, ""
+}
+
+// updateFriend is the UPDATEFRIEND about a. r.mu is held.
+func (r *Router) updateFriend(a accounts.Account) *gsm.Message {
+	status, game := r.friendStatus(a)
+	return gsm.UpdateFriend(a.Name, status, game)
+}
+
+// fillInvite fills in the room of a game invite. The invite is [u32 16, 16 bytes]: [command, 1, lobby,
+// room] in Chaos Theory. Pandora Tomorrow starts its game as soon as the room is made and calls its room
+// 0 from then on, so it sends the invite all zeros and the friend's game finds no room ("Server is no
+// more available"). When the room part is empty, the server writes the sender's lobby and room into it.
+// r.mu is held.
+func (r *Router) fillInvite(c *client, payload dl.Value) dl.Value {
+	parts, ok := payload.List()
+	if !ok || len(parts) != 2 || r.PlayerGroup == nil || c.account == nil {
+		return payload
+	}
+	data, ok := parts[1].Bin()
+	if !ok || len(data) != 16 {
+		return payload
+	}
+	for _, b := range data[4:] {
+		if b != 0 {
+			return payload
+		}
+	}
+	lobby, room, ok := r.PlayerGroup(c.account.Name)
+	if !ok || room == 0 {
+		return payload
+	}
+	out := append([]byte(nil), data...)
+	binary.LittleEndian.PutUint32(out[4:], 1)
+	binary.LittleEndian.PutUint32(out[8:], uint32(lobby))
+	binary.LittleEndian.PutUint32(out[12:], uint32(room))
+	r.WMLog.Infof("invite from %s: filled in lobby %d room %d", c.username, lobby, room)
+	return dl.L(parts[0], dl.B(out))
+}
+
+// DefaultGameID is the game id told to friends before the player's lobby login says it.
+var DefaultGameID = "PANDORAPC2"
+
+// RefreshFriend tells the friends of the named player its current status (the lobby calls it when the
+// player joins or leaves a room, so Join shows up and goes away).
+func (r *Router) RefreshFriend(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for c := range r.wm {
+		if c.account != nil && strings.EqualFold(c.account.Name, name) {
+			r.notifyFriendOf(c, true)
+			return
+		}
+	}
+}
+
 func (r *Router) online(a accounts.Account) bool {
 	for c := range r.wm {
 		if c.account != nil && c.account.ID == a.ID {
@@ -252,7 +331,7 @@ func (r *Router) sendFriendList(c *client) {
 		return
 	}
 	for _, f := range friends {
-		r.send(c, gsm.UpdateFriend(f.Name, r.online(f)))
+		r.send(c, r.updateFriend(f))
 	}
 }
 
@@ -273,7 +352,11 @@ func (r *Router) notifyFriendOf(c *client, online bool) {
 	}
 	for other := range r.wm {
 		if other != c && other.account != nil && ids[other.account.ID] {
-			r.send(other, gsm.UpdateFriend(c.account.Name, online))
+			if online {
+				r.send(other, r.updateFriend(*c.account))
+			} else {
+				r.send(other, gsm.UpdateFriend(c.account.Name, gsm.FriendOffline, ""))
+			}
 		}
 	}
 }
@@ -328,7 +411,7 @@ func (r *Router) handleWM(c *client, req *gsm.Message) (*gsm.Message, func(), er
 		r.WMLog.Infof("%s added friend %s", c.username, friend.Name)
 		// the game adds the friend to its list on this update, not on the reply
 		return gsm.Success(req, dl.S(friend.Name)), func() {
-			r.send(c, gsm.UpdateFriend(friend.Name, r.online(*friend)))
+			r.send(c, r.updateFriend(*friend))
 		}, nil
 	case gsm.DELFRIEND:
 		// [name]
@@ -348,8 +431,47 @@ func (r *Router) handleWM(c *client, req *gsm.Message) (*gsm.Message, func(), er
 			}
 		}
 		return gsm.Success(req, v), nil, nil
+	case gsm.PEERPLAYER:
+		// [target, payload]: a message to a friend (game invites). Passed on as PEERMSG [sender, payload].
+		name, err := needStr(req.Data, 0, "player name")
+		if err != nil {
+			return nil, nil, err
+		}
+		payload, ok := req.Data.At(1)
+		if !ok {
+			return nil, nil, errors.New("malformed PEERPLAYER: no payload")
+		}
+		payload = r.fillInvite(c, payload)
+		for o := range r.wm {
+			if o != c && o.account != nil && strings.EqualFold(o.account.Name, name) {
+				r.WMLog.Infof("%s sent %s a message (invite)", c.username, o.account.Name)
+				r.send(o, gsm.Notification(gsm.PEERMSG, gsm.PartyRouter, gsm.PartyPlayer, dl.List{dl.S(c.username), payload}))
+				return gsm.Success(req, dl.S(o.account.Name)), nil, nil
+			}
+		}
+		r.WMLog.Infof("%s sent %s a message, but they aren't online", c.username, name)
+		return gsm.Fail(req, FriendUnknown), nil, nil
 	case gsm.FRIENDLIST:
 		return gsm.Success(req), func() { r.sendFriendList(c) }, nil
+	case gsm.MODIFYUSER:
+		// "Modify Ubi.com Password": ['', new password, name, ...profile fields]. The wait module
+		// connection is already logged in, so only the new password is used.
+		if c.account == nil {
+			return nil, nil, errors.New("MODIFYUSER before LOGINWAITMODULE")
+		}
+		password, err := needStr(req.Data, 1, "new password")
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := r.Env.Accounts.SetPassword(*c.account, password); err != nil {
+			var le *accounts.LoginError
+			if errors.As(err, &le) {
+				return gsm.Fail(req, le.Reason), nil, nil
+			}
+			return nil, nil, err
+		}
+		r.Log.Infof("%s changed their password", c.username)
+		return gsm.Success(req), nil, nil
 	case gsm.DISCONNECTFRIENDS:
 		// sent when the player leaves ubi.com; friends hear they went offline when the connection closes
 		return gsm.Success(req), nil, nil
@@ -440,12 +562,28 @@ func (r *Router) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, error) {
 		if _, ok := args.At(0); !ok {
 			return nil, errors.New("malformed lobby LOGIN")
 		}
+		if game, ok := args.Str(0); ok && game != "" {
+			c.game = game
+		}
 		return gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess), dl.Strs(strconv.Itoa(int(gsm.LobbyLogin)))}), nil
 	case gsm.LobbyChangeRequestedLobbies:
 		if _, ok := args.At(0); !ok {
 			return nil, errors.New("malformed CHANGE_REQUESTED_LOBBIES")
 		}
 		return r.lobbyList(req), nil
+	case gsm.LobbyPlayerGroupGet:
+		// [name]: where a friend is (asked after ADDFRIEND and for Join Friend). Answered like the Chaos
+		// Theory server: ['106', [name, [1, lobby], [lobby, room]]] without the result wrapper, or a refusal
+		// when the player isn't in a room. Without an answer the connection used to be dropped.
+		name, _ := args.Str(0)
+		if r.PlayerGroup != nil {
+			if lobbyID, roomID, ok := r.PlayerGroup(name); ok && roomID != 0 {
+				lb := strconv.Itoa(lobbyID)
+				return gsm.Reply(req, gsm.LOBBY_MSG, dl.List{dl.S(strconv.Itoa(int(sub))),
+					dl.L(dl.S(name), dl.Strs("1", lb), dl.Strs(lb, strconv.Itoa(roomID)))}), nil
+			}
+		}
+		return gsm.LobbyFail(req, gsm.LobbyErrGroupNotExist, name), nil
 	}
 	return nil, fmt.Errorf("no request handler for %s lobby message", sub)
 }

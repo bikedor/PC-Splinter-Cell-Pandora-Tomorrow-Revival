@@ -67,7 +67,11 @@ func TestUpdateFriendVectors(t *testing.T) {
 	for key, online := range map[string]bool{"update_friend_online": true, "update_friend_offline": false} {
 		var want string
 		testvec.Get(t, all, key, &want)
-		if got := gsm.UpdateFriend("bob", online).MustEncode(); !bytes.Equal(got, testvec.Hex(t, want)) {
+		status := uint32(1)
+		if online {
+			status = 0
+		}
+		if got := gsm.UpdateFriend("bob", status, "").MustEncode(); !bytes.Equal(got, testvec.Hex(t, want)) {
 			t.Errorf("%s: %x, want %s", key, got, want)
 		}
 	}

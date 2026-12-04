@@ -601,6 +601,26 @@ func (s *Store) PruneUnused(cutoff time.Time) (int64, error) {
 	return n, err
 }
 
+// SetPassword replaces an account's password (a new salt and hash).
+func (s *Store) SetPassword(account Account, password string) error {
+	if password == "" {
+		return ErrPasswordMalformed
+	}
+	salt := make([]byte, saltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	hash, err := hashPassword(password, salt)
+	if err != nil {
+		return err
+	}
+	return s.tx(func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(context.Background(),
+			"UPDATE accounts SET hash = ?, salt = ? WHERE id = ?", hash, salt, account.ID)
+		return err
+	})
+}
+
 // SetVerifier makes the account a token account with the challenge verifier.
 func (s *Store) SetVerifier(account Account, verifier []byte) error {
 	return s.tx(func(conn *sql.Conn) error {

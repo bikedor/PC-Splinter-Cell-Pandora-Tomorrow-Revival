@@ -2,6 +2,7 @@ package gsm
 
 import (
 	"encoding/binary"
+	"os"
 	"strconv"
 	"unicode/utf8"
 
@@ -62,15 +63,31 @@ func ProxyJoinWaitModule(req *Message, user, ip string, port int) *Message {
 	return Success(req, dl.L(dl.S(Cap(user, UsernameSize)), dl.S(ip), dl.S(strconv.Itoa(port))))
 }
 
-// UpdateFriend is the UPDATEFRIEND notification [name, status, mood, ?, ?, ?] (0x00428c60). Status 0 is
-// online: the game keeps (status == 1) per friend (0x00b210f0) and draws such a friend disabled (0x009d7610).
-func UpdateFriend(name string, online bool) *Message {
-	status := uint32(1)
-	if online {
-		status = 0
+// Friend statuses of UPDATEFRIEND. The game keeps (status == 1) per friend (0x00b210f0) and draws such a
+// friend disabled (0x009d7610); 10 marks a friend in a room, which enables Join (same as Chaos Theory).
+//
+// Pandora Tomorrow PC shows a friend sent status 0 as offline, and one sent 10 as online. 10 reads as
+// flags 0x02 | 0x08 (online, in a game), so online is 2. UBIGS_FRIEND_ONLINE, UBIGS_FRIEND_OFFLINE and
+// UBIGS_FRIEND_JOINABLE change the values for testing.
+var (
+	FriendOnline   = envStatus("UBIGS_FRIEND_ONLINE", 2)
+	FriendOffline  = envStatus("UBIGS_FRIEND_OFFLINE", 1)
+	FriendJoinable = envStatus("UBIGS_FRIEND_JOINABLE", 10)
+)
+
+func envStatus(name string, def uint32) uint32 {
+	if v, err := strconv.ParseUint(os.Getenv(name), 0, 32); err == nil {
+		return uint32(v)
 	}
+	return def
+}
+
+// UpdateFriend is the UPDATEFRIEND notification [name, status, mood, ?, ?, game] (0x00428c60). game is the
+// game id the friend is playing: the game shows a friend as playing it (and offers Join and Invite) only
+// when it equals its own id, so it is empty for an offline friend.
+func UpdateFriend(name string, status uint32, game string) *Message {
 	return Notification(UPDATEFRIEND, PartyRouter, PartyPlayer,
-		dl.List{dl.S(name), U32(status), dl.S(""), U32(0), U32(0), dl.S("")})
+		dl.List{dl.S(name), U32(status), dl.S(""), U32(0), U32(0), dl.S(game)})
 }
 
 // LobbyReply is a LOBBY_MSG reply or notification payload: [result, [subtype, data...]].

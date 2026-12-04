@@ -11,5 +11,7 @@ __pycache__/
 *.orig
 /PT-CHANGES.diff
 /local/
-/start-pt.local.bat
+/*.local.bat
 /logs/
+/rebuild.request
+/build.local.*
