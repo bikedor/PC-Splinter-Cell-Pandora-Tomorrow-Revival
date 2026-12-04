@@ -207,6 +207,16 @@ func TestReplyVectors(t *testing.T) {
 		if got != exp || res.Header.Type != want.Header.Type || res.Header.Sender != want.Header.Sender {
 			t.Errorf("%s: %s %s, want %s %s", v.Name, res.Header.Type, got, want.Header.Type, exp)
 		}
+		if v.Name == "lobby_login" {
+			// Pandora Tomorrow never asks for the lobby list, so the server pushes it after the login reply
+			push, err := wm.Recv(2 * time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, _ := push.Data.Int(0); push.Header.Type != gsm.LOBBY_MSG || n != int(gsm.LobbyGroupInfo) {
+				t.Errorf("after the lobby login: %s %s, want the pushed GROUP_INFO", push.Header.Type, push.Data)
+			}
+		}
 	}
 	// the module-ready notice gets no reply (an echo would block the game's proxy messages)
 	wm.Send(gsm.PROXY_HANDLER, dl.L(dl.S("3"), dl.S("1")))

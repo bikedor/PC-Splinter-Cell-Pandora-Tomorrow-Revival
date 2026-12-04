@@ -29,11 +29,17 @@ func (c *GSClient) SendMsg(m *gsm.Message) bool {
 }
 
 // ServeGS reads messages until the connection ends and passes each to handle. A message that can't be
-// parsed, or an error from handle, closes the connection.
+// parsed, or an error from handle, closes the connection; one whose only fault is its sender or receiver
+// is logged with its bytes and skipped.
 func (c *GSClient) ServeGS(handle func(*gsm.Message) error) {
 	for !c.Closed() {
 		c.ExtendRead()
 		msg, _, err := gsm.Read(c.Conn, c.Session.Blowfish)
+		if errors.Is(err, gsm.ErrSkipped) {
+			// a sound message with an odd sender or receiver: dropped, the stream is still in step
+			c.Log.Warnf("from %s: %v", c.RemoteAddr(), err)
+			continue
+		}
 		if err != nil {
 			switch {
 			case c.Closed():

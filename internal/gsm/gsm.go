@@ -200,6 +200,34 @@ func (m *Message) MustEncode() []byte {
 	return b
 }
 
+// ErrSkipped is returned by Read for a message whose header names an unknown sender or receiver but is
+// otherwise sound (known type, sane size): its bytes were read and dropped, so the stream is still in step
+// and the connection can go on. Neither reference server accepts such a party either, so it is logged.
+var ErrSkipped = errors.New("message skipped")
+
+// partyOnly reports whether a header's only fault is its sender or receiver.
+func partyOnly(h Header) bool {
+	_, okS := partyNames[h.Sender]
+	_, okR := partyNames[h.Receiver]
+	return (!okS || !okR) && h.Property <= PropGSEncrypt && h.Type.Known() && h.Size >= HeaderSize && h.Size <= MaxSize
+}
+
+// credentialTypes carry passwords or key material; logs never show their payload.
+var credentialTypes = map[Type]bool{LOGIN: true, NEWUSERREQUEST: true, MODIFYUSER: true, ADMINLOGIN: true,
+	LOGINARENA: true, KEY_EXCHANGE: true}
+
+// dump is a skipped message for logs: its header, and up to n payload bytes unless the type carries
+// credentials.
+func dump(h Header, b []byte, n int) string {
+	if credentialTypes[h.Type] {
+		return fmt.Sprintf("% x + %dB not shown", b[:HeaderSize], len(b)-HeaderSize)
+	}
+	if len(b) > n {
+		return fmt.Sprintf("% x ...", b[:n])
+	}
+	return fmt.Sprintf("% x", b)
+}
+
 // Read reads one message from a stream: the header, then as many bytes as it says.
 func Read(r io.Reader, bfKey *crypto.Blowfish) (*Message, []byte, error) {
 	head := make([]byte, HeaderSize)
@@ -208,7 +236,15 @@ func Read(r io.Reader, bfKey *crypto.Blowfish) (*Message, []byte, error) {
 	}
 	h, err := ParseHeader(head)
 	if err != nil {
-		return nil, nil, err
+		if partyOnly(h) {
+			buf := make([]byte, h.Size)
+			copy(buf, head)
+			if _, rerr := io.ReadFull(r, buf[HeaderSize:]); rerr != nil {
+				return nil, nil, fmt.Errorf("%w (header % x)", err, head)
+			}
+			return nil, buf, fmt.Errorf("%w: %v; %s (%dB): %s", ErrSkipped, err, h.Type, h.Size, dump(h, buf, 48))
+		}
+		return nil, nil, fmt.Errorf("%w (header % x)", err, head)
 	}
 	if h.Size > MaxSize {
 		return nil, nil, bad("message of %dB is over the %dB limit", h.Size, MaxSize)

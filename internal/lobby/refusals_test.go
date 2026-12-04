@@ -2,10 +2,10 @@ package lobby_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/dl"
-	"github.com/DigitalCyberSoft/ubi-gs-go/internal/gsm"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/lobby"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/server"
 )
@@ -45,13 +45,13 @@ func TestCreateRoomRefused(t *testing.T) {
 		t.Fatalf("the lobby heard of a refused room: %v", got)
 	}
 
-	// unreadable room info, and a malformed request: refused too, the name cut to the game's buffer
-	long := "a name longer than the 36 bytes the game keeps"
+	// room info that is neither Heroes V's nor Pandora Tomorrow's: kept as the game sent it (this fork
+	// passes unknown room info on rather than refusing the room)
 	alice.Close()
 	bob.msgs()
-	bob.lobby("12", dl.S("1"), dl.S(long), dl.S(game), dl.S("7"), dl.S("2"), dl.S("0"), dl.B([]byte{1, 2, 3}),
+	bob.lobby("12", dl.S("1"), dl.S("odd"), dl.S(game), dl.S("7"), dl.S("2"), dl.S("0"), dl.B([]byte{1, 2, 3}),
 		dl.S(""), dl.S(""), dl.S(gsVersion), dl.B(nil))
-	if got := reply(t, bob.msgs(), "12"); got != "['39', ['12', ['24', '"+long[:gsm.LobbyNameSize-1]+"']]]" {
+	if got := reply(t, bob.msgs(), "12"); !strings.HasPrefix(got, "['38', ['12', [") {
 		t.Fatalf("unreadable room info: %s", got)
 	}
 	bob.lobby("12", dl.S("1"))

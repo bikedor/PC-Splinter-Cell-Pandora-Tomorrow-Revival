@@ -421,12 +421,41 @@ func (l *Lobby) memberData(subject, viewer *client, groupID int) []byte {
 	if subject == viewer {
 		return data
 	}
-	p, err := h5.DeserializePlayerInfo(data)
-	if err != nil {
-		// not a Heroes V player info (Pandora Tomorrow's is a different structure): pass it on unchanged
+	if p, err := h5.DeserializePlayerInfo(data); err == nil {
+		return l.playerInfoFor(p, subject, viewer, groupID).Serialize()
+	}
+	if p, err := pt.DeserializePlayerInfo(data); err == nil {
+		return l.ptPlayerInfoFor(p, data, subject, viewer, groupID)
+	}
+	// neither a Heroes V nor a Pandora Tomorrow player info: pass it on unchanged
+	return data
+}
+
+// ptPlayerInfoFor is a Pandora Tomorrow player info as the viewer sees it, by the same rule as Heroes V's:
+// with the relay on, the subject's relay address (cleared if it has none yet); with it off, its own
+// addresses for the members of its room, and none for anyone else. data is the blob as the game sent it.
+//
+// "Its room" is the room both are in now, whatever group the message is about: the game sends
+// SET_PLAYER_INFO again after joining a room, just before it connects (JOIN_ROOM, then two
+// SET_PLAYER_INFO, then GAME_CONNECTED in the captures), and that update goes out lobby-wide.
+func (l *Lobby) ptPlayerInfoFor(p *pt.PlayerInfo, data []byte, subject, viewer *client, groupID int) []byte {
+	sameRoom := subject.roomID != 0 && subject.roomID == viewer.roomID
+	if !p.HasAddrs() {
 		return data
 	}
-	return l.playerInfoFor(p, subject, viewer, groupID).Serialize()
+	c := *p
+	switch {
+	case l.Relay != nil:
+		c.ClearAddrs()
+		if a, ok := l.Relay.PeerAddr(subject.IP, p.Addrs[0], viewer.IP); ok {
+			c.SetAll(a)
+		}
+	case sameRoom || inRoom(subject, viewer, groupID):
+		return data
+	default:
+		c.ClearAddrs()
+	}
+	return c.Serialize()
 }
 
 // roomEntry is the subject's entry in the room info, if any.

@@ -90,3 +90,20 @@ func TestHeadersHook(t *testing.T) {
 		t.Fatal("hook not applied")
 	}
 }
+
+// A Windows checkout embeds servers.ini with CRLF lines: addresses and port offsets must still apply,
+// and every line keeps its ending.
+func TestServersINICRLF(t *testing.T) {
+	keep := serversINI
+	defer func() { serversINI = keep }()
+	serversINI = "[Servers]\r\nRouterIP0=127.0.0.1\r\nRouterPort0=7777\r\nProxyIP1=127.0.0.1\r\nProxyPort1=7783\r\n"
+	got := ServersINI("203.0.113.5", 100)
+	want := "[Servers]\r\nRouterIP0=203.0.113.5\r\nRouterPort0=7877\r\nProxyIP1=203.0.113.5\r\nProxyPort1=7883\r\n"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	serversINI = strings.ReplaceAll(serversINI, "\r\n", "\n")
+	if got := ServersINI("203.0.113.5", 100); got != strings.ReplaceAll(want, "\r\n", "\n") {
+		t.Fatalf("LF: %q", got)
+	}
+}

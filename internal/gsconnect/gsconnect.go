@@ -23,9 +23,10 @@ var splinterCellINI string
 
 var (
 	// a game id: Heroes V and its expansions send HEROES_ and 16 hex digits, one per game and version
-	gameID   = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
-	ipLine   = regexp.MustCompile(`(?m)^(\w+IP\d+)=.*$`)
-	portLine = regexp.MustCompile(`(?m)^\w+Port\d+=\d+$`)
+	gameID = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+	// both keep the line's ending: a Windows checkout embeds servers.ini with CRLF lines
+	ipLine   = regexp.MustCompile(`(?m)^(\w+IP\d+)=[^\r\n]*`)
+	portLine = regexp.MustCompile(`(?m)^\w+Port\d+=\d+(\r?)$`)
 )
 
 // Splinter Cell: Chaos Theory ids, served their own file as the reference does.
@@ -61,12 +62,13 @@ func ServersINI(host string, offset int, extra ...string) string {
 	}
 	if offset != 0 {
 		ini = portLine.ReplaceAllStringFunc(ini, func(line string) string {
-			key, value, _ := strings.Cut(line, "=")
+			body := strings.TrimSuffix(line, "\r")
+			key, value, _ := strings.Cut(body, "=")
 			n, err := strconv.Atoi(strings.TrimSpace(value))
 			if err != nil {
 				return line
 			}
-			return key + "=" + strconv.Itoa(n+offset)
+			return key + "=" + strconv.Itoa(n+offset) + line[len(body):]
 		})
 	}
 	return ini

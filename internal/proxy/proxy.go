@@ -159,6 +159,21 @@ func (p *Proxy) player(name, ip string) (*accounts.Account, error) {
 	return p.Env.Accounts.Find(name)
 }
 
+// strList is the strings of the list at l[i] (nil if there is none).
+func strList(l dl.List, i int) []string {
+	sub, ok := l.List(i)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for j := range sub {
+		if v, ok := sub.Str(j); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func failure(reason string) dl.Value { return dl.L(dl.S(gsm.ResultFail), dl.Strs(reason)) }
 
 // LadderKey is the ladder a game's ladder id names.
@@ -184,6 +199,12 @@ func (p *Proxy) ladderQuery(c *client, body dl.List) (dl.Value, error) {
 	}
 	queryType, _ := query[0].Str()
 	args, _ := query[1].List()
+	// Pandora Tomorrow names the columns it wants; Heroes V sends [[], [], []] and reads its fixed row
+	if spec, ok := request.List(5); ok {
+		if columns := strList(spec, 0); len(columns) > 0 {
+			return p.columnQuery(c, requestID, LadderKey(game, ladderID), queryType, args, columns, strList(spec, 1))
+		}
+	}
 	// pivot queries (1, 7): [user, count]
 	if (queryType != "1" && queryType != "7") || len(args) == 0 {
 		return failure("0"), nil

@@ -378,3 +378,27 @@ func TestExistingFamilyAccountsKept(t *testing.T) {
 		t.Fatalf("%d accounts, want 3", n)
 	}
 }
+
+func TestLadder(t *testing.T) {
+	s, err := Open(Memory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	a, _ := s.Login("alice", "pw")
+	b, _ := s.Login("bob", "pw")
+	if err := s.SetLadderStats(b, "G/0", map[string]int64{"GEN_SCORE": 40, "SPY_SCORE": 25}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetLadderStats(a, "OTHER/0", map[string]int64{"GEN_SCORE": 99})
+	list, err := s.Ladder("G/0")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("%v %v", list, err)
+	}
+	if list[0].Account.Name != "alice" || len(list[0].Stats) != 0 {
+		t.Errorf("alice: %+v (another ladder's fields leaked in?)", list[0])
+	}
+	if list[1].Account.Name != "bob" || list[1].Stats["GEN_SCORE"] != 40 || list[1].Stats["SPY_SCORE"] != 25 {
+		t.Errorf("bob: %+v", list[1])
+	}
+}

@@ -764,6 +764,42 @@ func (s *Store) LadderStats(account Account, ladder string) (map[string]int64, e
 	return out, err
 }
 
+// LadderEntry is an account and its stored fields on one ladder (empty if it has none yet).
+type LadderEntry struct {
+	Account Account
+	Stats   map[string]int64
+}
+
+// Ladder returns every account with its stored fields on the ladder, ordered by account id: a ranking
+// lists every player, with or without games.
+func (s *Store) Ladder(ladder string) ([]LadderEntry, error) {
+	var out []LadderEntry
+	err := s.query(func(db *sql.DB) error {
+		rows, err := db.Query(`SELECT accounts.id, accounts.name, ladder.field, ladder.value FROM accounts
+    LEFT JOIN ladder ON ladder.account = accounts.id AND ladder.game = ? ORDER BY accounts.id`, ladder)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a Account
+			var field sql.NullString
+			var value sql.NullInt64
+			if err := rows.Scan(&a.ID, &a.Name, &field, &value); err != nil {
+				return err
+			}
+			if n := len(out); n == 0 || out[n-1].Account.ID != a.ID {
+				out = append(out, LadderEntry{Account: a, Stats: map[string]int64{}})
+			}
+			if field.Valid && value.Valid {
+				out[len(out)-1].Stats[field.String] = value.Int64
+			}
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // SetLadderStats stores ladder fields of the account.
 func (s *Store) SetLadderStats(account Account, ladder string, stats map[string]int64) error {
 	return s.tx(func(conn *sql.Conn) error {

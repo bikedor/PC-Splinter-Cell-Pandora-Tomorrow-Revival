@@ -2,6 +2,7 @@ package gsm_test
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -142,4 +143,40 @@ func FuzzDecode(f *testing.F) {
 		}
 		gsm.Read(bytes.NewReader(b), nil)
 	})
+}
+
+// A message whose only fault is its sender is read whole and skipped; the next one still reads.
+func TestReadSkipsBadParty(t *testing.T) {
+	odd := []byte{0, 0, 9, 1, 58, 0x02, 0xAA, 0xBB, 0xCC} // STILLALIVE, sender 0, 3 payload bytes
+	good := []byte{0, 0, 6, 1, 58, 0x42}
+	r := bytes.NewReader(append(append([]byte{}, odd...), good...))
+	_, raw, err := gsm.Read(r, nil)
+	if !errors.Is(err, gsm.ErrSkipped) || errors.Is(err, gsm.ErrBadMessage) {
+		t.Fatalf("odd sender: %v", err)
+	}
+	if !bytes.Equal(raw, odd) || !strings.Contains(err.Error(), "aa bb cc") {
+		t.Errorf("skipped bytes not kept or logged: %x, %v", raw, err)
+	}
+	if m, _, err := gsm.Read(r, nil); err != nil || m.Header.Type != gsm.STILLALIVE {
+		t.Fatalf("message after the skipped one: %v", err)
+	}
+	// anything else wrong still closes, and says what the header was
+	_, _, err = gsm.Read(bytes.NewReader([]byte{0, 0, 6, 1, 0xFE, 0x02}), nil)
+	if !errors.Is(err, gsm.ErrBadMessage) || errors.Is(err, gsm.ErrSkipped) || !strings.Contains(err.Error(), "00 00 06 01 fe 02") {
+		t.Errorf("unknown type with sender 0: %v", err)
+	}
+	// a bad sender with an oversized length is not trusted either
+	_, _, err = gsm.Read(bytes.NewReader([]byte{0x10, 0, 0, 1, 58, 0x02}), nil)
+	if errors.Is(err, gsm.ErrSkipped) || err == nil {
+		t.Errorf("oversized bad-sender message skipped: %v", err)
+	}
+}
+
+// A skipped message that can carry a password is logged without its payload.
+func TestSkippedCredentialsNotLogged(t *testing.T) {
+	login := []byte{0, 0, 10, 1, byte(gsm.LOGIN), 0x02, 's', 'e', 'c', 'r'}
+	_, _, err := gsm.Read(bytes.NewReader(login), nil)
+	if !errors.Is(err, gsm.ErrSkipped) || strings.Contains(err.Error(), "73 65 63 72") || !strings.Contains(err.Error(), "4B not shown") {
+		t.Errorf("LOGIN payload in the log: %v", err)
+	}
 }

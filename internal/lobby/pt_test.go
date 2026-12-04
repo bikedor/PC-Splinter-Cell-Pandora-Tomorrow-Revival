@@ -44,13 +44,13 @@ func ptClient(ip string, room int) *client {
 
 func ptSetup(t *testing.T, relay Relay) (*Lobby, *room, *client, *client) {
 	t.Helper()
-	host, guest := ptClient("10.1.1.1", 5), ptClient("10.2.2.2", 0)
+	host, guest := ptClient("10.1.1.1", FirstRoomID), ptClient("10.2.2.2", 0)
 	blob := ptBlob(t)
 	info, err := pt.DeserializeRoomInfo(blob)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &room{id: 5, name: dl.S("room"), master: host.username, ip: host.IP, groupInfo: blob, ptInfo: info}
+	r := &room{id: FirstRoomID, name: dl.S("room"), master: host.username, ip: host.IP, groupInfo: blob, ptInfo: info}
 	return &Lobby{Relay: relay, clients: []*client{host, guest}, rooms: []*room{r}}, r, host, guest
 }
 
@@ -136,5 +136,73 @@ func TestPTGameData(t *testing.T) {
 	other := dl.B([]byte("not a room info"))
 	if got, _ := l.gameData(r, other, guest).Bin(); string(got) != "not a room info" {
 		t.Error("unknown data was changed")
+	}
+}
+
+// ptPlayer is a Pandora Tomorrow player info for 192.168.1.113, ports 61386-61388.
+func ptPlayer(t *testing.T) []byte {
+	t.Helper()
+	b := make([]byte, pt.PlayerInfoSize)
+	b[24], b[28] = 0x62, 0x0f
+	for i, off := range []int{44, 68, 92} {
+		copy(b[off:], "192.168.1.113")
+		copy(b[off+16:], []byte{192, 168, 1, 113})
+		port := 61386 + i
+		b[off+20], b[off+21] = byte(port>>8), byte(port)
+		b[off+22], b[off+23] = 0x22, 0x3f
+	}
+	return b
+}
+
+func TestPTPlayerInfo(t *testing.T) {
+	blob := ptPlayer(t)
+	hasAddr := func(b []byte) bool { return bytes.Contains(b, []byte{192, 168, 1, 113}) }
+
+	// relay off: the player's room sees its addresses, the rest of the lobby doesn't
+	l, r, host, guest := ptSetup(t, nil)
+	host.playerInfo = blob
+	if got := l.memberData(host, host, r.id); !bytes.Equal(got, blob) {
+		t.Error("the player itself got a changed blob")
+	}
+	if got := l.memberData(host, guest, 1); hasAddr(got) || len(got) != pt.PlayerInfoSize {
+		t.Errorf("a lobby viewer got the addresses: %x", got)
+	}
+	guest.roomID = r.id
+	if got := l.memberData(host, guest, r.id); !bytes.Equal(got, blob) {
+		t.Errorf("a room member got a changed blob: %x", got)
+	}
+	// the update the game sends from inside a room goes out lobby-wide: its room-mate still gets it whole
+	if got := l.memberData(host, guest, 1); !bytes.Equal(got, blob) {
+		t.Errorf("a room-mate got a changed blob in a lobby-wide update: %x", got)
+	}
+	guest.roomID = 0
+	// a blob from before the NAT check has nothing to hide: as sent
+	empty := make([]byte, pt.PlayerInfoSize)
+	host.playerInfo = empty
+	if got := l.memberData(host, guest, 1); !bytes.Equal(got, empty) {
+		t.Error("an address-less blob was changed")
+	}
+
+	// relay on: everybody else sees the relay address in all three entries
+	l, r, host, guest = ptSetup(t, fakeRelay{known: true})
+	host.playerInfo = blob
+	got := l.memberData(host, guest, r.id)
+	p, err := pt.DeserializePlayerInfo(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range p.Addrs {
+		if a != netip.MustParseAddrPort("198.51.100.7:50000") {
+			t.Errorf("relay on, entry %d: %v", i, a)
+		}
+	}
+	if !bytes.Equal(host.playerInfo, blob) {
+		t.Error("the stored blob was changed")
+	}
+	// relay on but no relay port yet: nothing real leaks
+	l, r, host, guest = ptSetup(t, fakeRelay{known: false})
+	host.playerInfo = blob
+	if got := l.memberData(host, guest, r.id); hasAddr(got) {
+		t.Errorf("relay without a port leaked the address: %x", got)
 	}
 }

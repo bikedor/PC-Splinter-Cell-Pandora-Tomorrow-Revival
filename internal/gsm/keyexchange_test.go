@@ -71,3 +71,30 @@ func TestKeyExchangeSharedServerKey(t *testing.T) {
 		t.Fatal("each exchange generated its own server key")
 	}
 }
+
+// Pandora Tomorrow's default: step 2 sets the session key and sends nothing back.
+func TestKeyExchangeStep2Silent(t *testing.T) {
+	gsm.KeyExchange2Reply = false
+	defer func() { gsm.KeyExchange2Reply = true }()
+	game, err := crypto.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s gsm.Session
+	res, err := s.KeyExchange(keyExchange("1", game.PublicKey.Marshal()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sv, err := crypto.ParsePublicKey(replyKey(t, res))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := crypto.EncryptPKCS1v15(nil, sv, crypto.NewSessionKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = s.KeyExchange(keyExchange("2", enc))
+	if err != nil || res != nil || s.Blowfish == nil {
+		t.Fatalf("step 2: reply %v, err %v, key set %v", res, err, s.Blowfish != nil)
+	}
+}

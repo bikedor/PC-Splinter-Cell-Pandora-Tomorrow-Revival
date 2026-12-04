@@ -3,6 +3,7 @@ package relay
 import (
 	"net"
 	"net/netip"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,6 +143,9 @@ func TestExpiryAndCaps(t *testing.T) {
 }
 
 func TestRangeUsedUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can bind port 1")
+	}
 	r := newRelay(t, Config{})
 	r.cfg.PortMin, r.cfg.PortMax, r.next = 1, 1, 1 // a port this user can't bind
 	_, ra := game(t)
