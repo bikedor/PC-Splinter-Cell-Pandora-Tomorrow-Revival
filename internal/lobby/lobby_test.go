@@ -465,3 +465,31 @@ func TestRelayMode(t *testing.T) {
 		t.Fatalf("relay totals %+v", tot)
 	}
 }
+
+// PT sends JOIN_LOBBY twice in a row on its way back from a room: the rooms it learns of must come once.
+func TestJoinLobbyTwice(t *testing.T) {
+	s := start(t, nil)
+	host := join(t, s, "127.0.0.2", "host", "pw")
+	guest := join(t, s, "127.0.0.3", "guest", "pw")
+	host.createRoom()
+	guest.msgs()
+	guest.lobby("8", dl.S("1"))
+	guest.msgs()
+	guest.lobby("23", dl.S("1"), dl.S(""), dl.S("320"))
+	guest.lobby("23", dl.S("1"), dl.S(""), dl.S("320"))
+	msgs := guest.msgs()
+	if n := len(notifs(msgs, "54")); n != 1 {
+		t.Fatalf("the room came %d times", n)
+	}
+	ok := 0
+	for _, m := range msgs {
+		if r, _ := m.Str(0); r == "38" {
+			if sub, _ := m.List(1); len(sub) > 0 && sub[0].String() == "'23'" {
+				ok++
+			}
+		}
+	}
+	if ok != 2 {
+		t.Fatalf("%d JOIN_LOBBY successes, want 2", ok)
+	}
+}

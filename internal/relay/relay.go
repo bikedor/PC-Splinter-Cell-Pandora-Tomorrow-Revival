@@ -233,7 +233,16 @@ func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) 
 		best = e
 	} else if e := r.byReal[netip.AddrPortFrom(hint.Addr().Unmap(), hint.Port())]; e != nil && e.real.Addr() == player {
 		best = e
-	} else {
+	} else if r.ownSocket(player, hint) {
+		// a socket the player's own data names at the player's own address (a LAN player, or one not
+		// behind NAT): its port now, so peers get the right address before any datagram or ping
+		if e, err := r.allocate(netip.AddrPortFrom(player, hint.Port())); err == nil {
+			best = e
+		} else {
+			r.Log.Warnf("no relay port for %s: %v", netip.AddrPortFrom(player, hint.Port()), err)
+		}
+	}
+	if best == nil {
 		for _, e := range r.byReal {
 			if e.real.Addr() == player && (best == nil || e.seen.After(best.seen)) {
 				best = e
@@ -244,6 +253,19 @@ func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) 
 		return netip.AddrPort{}, false
 	}
 	return netip.AddrPortFrom(r.hostFor(viewer.Unmap()), best.port), true
+}
+
+// ownSocket reports whether hint is a real socket of the player at its own address that has no relay
+// port yet. r.mu is held.
+func (r *Relay) ownSocket(player netip.Addr, hint netip.AddrPort) bool {
+	if r.closed || hint.Port() == 0 || hint.Addr().Unmap() != player {
+		return false
+	}
+	// never a relay address: a port of the relay's own range at the server's address would loop
+	if p := int(hint.Port()); p >= r.cfg.PortMin && p <= r.cfg.PortMax {
+		return false
+	}
+	return r.byReal[netip.AddrPortFrom(player, hint.Port())] == nil
 }
 
 // IsRelayAddr reports whether a is one of the relay's addresses.
@@ -286,27 +308,24 @@ func (r *Relay) forward(dst *endpoint) {
 		start := time.Now()
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		r.mu.Lock()
-		// Look up the source first by exact IP:port. If that misses (the game
-		// uses a different source port than the NAT ping registered), fall back
-		// to any endpoint whose IP matches — the port the game sends from can
-		// differ from the port its NAT ping came from.
+		// The game talks from several sockets (its player info names three consecutive ports), and only
+		// one of them pings the NAT service. Each real socket gets a relay port of its own, so the reply
+		// to a datagram goes back to the socket that sent it: a socket of a player already known (same
+		// IP) is given its port on its first datagram here.
 		src := r.byReal[from]
-		if src == nil {
+		known := src != nil
+		if !known {
 			for _, e := range r.byReal {
 				if e.real.Addr() == from.Addr() {
-					src = e
+					known = true
 					break
 				}
 			}
 		}
-		ok := src != nil && src != dst && !r.closed
-		var out *net.UDPConn
-		if ok {
-			out = src.conn
-		}
+		closed := r.closed
 		r.mu.Unlock()
 		// only verified players of the same room or game, never arbitrary hosts
-		if !ok {
+		if !known || closed || src == dst {
 			r.drop(dst, from, "not a player's verified address")
 			continue
 		}
@@ -314,6 +333,23 @@ func (r *Relay) forward(dst *endpoint) {
 			r.drop(dst, from, "not in the same room or game")
 			continue
 		}
+		if src == nil {
+			var err error
+			r.mu.Lock()
+			if src = r.byReal[from]; src == nil && !r.closed {
+				src, err = r.allocate(from)
+			}
+			r.mu.Unlock()
+			if src == nil {
+				why := "the relay is closing"
+				if err != nil {
+					why = "no relay port for the socket: " + err.Error()
+				}
+				r.drop(dst, from, why)
+				continue
+			}
+		}
+		out := src.conn
 		if !r.take(dst, n, start) {
 			r.drop(dst, from, "over the rate limit")
 			continue
@@ -412,8 +448,16 @@ func (r *Relay) free(e *endpoint, why string) {
 func (r *Relay) Expire(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// a player's sockets go together: one that is quiet (a socket the game uses only to join) keeps its
+	// port while any other of the player's is in use, so the address its peers were told stays valid
+	latest := map[netip.Addr]time.Time{}
 	for _, e := range r.byReal {
-		if now.Sub(e.seen) > r.cfg.Idle {
+		if a := e.real.Addr(); e.seen.After(latest[a]) {
+			latest[a] = e.seen
+		}
+	}
+	for _, e := range r.byReal {
+		if now.Sub(latest[e.real.Addr()]) > r.cfg.Idle {
 			r.free(e, "idle")
 		}
 	}

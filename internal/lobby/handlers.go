@@ -115,11 +115,16 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 		if err != nil {
 			return nil, nil, err
 		}
+		res := gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess), dl.L(dl.S(strconv.Itoa(int(sub))), dl.L(args[0]))})
+		if c.lobbyID == id && c.roomID == 0 {
+			// Pandora Tomorrow sends JOIN_LOBBY twice in a row on its way back from a room: the second
+			// only gets its success, or every open room would reach it twice and show up twice in its list
+			return res, nil, nil
+		}
 		if c.lobbyID != 0 {
 			l.leaveLobby(c)
 		}
 		c.lobbyID = id
-		res := gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess), dl.L(dl.S(strconv.Itoa(int(sub))), dl.L(args[0]))})
 		l.sendMemberJoin(c, id, l.lobbyMembers(id))
 		l.Log.Infof("%s joined lobby %d", c.name(), id)
 		// Pandora Tomorrow never asks for the rooms: it only learns of a room from NEW_GROUP, so a player

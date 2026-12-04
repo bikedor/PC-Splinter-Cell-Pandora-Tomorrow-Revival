@@ -206,3 +206,26 @@ func TestPTPlayerInfo(t *testing.T) {
 		t.Errorf("relay without a port leaked the address: %x", got)
 	}
 }
+
+// portRelay stands in for a relay with a port per socket: 198.51.100.7, port 50000 + the hint's last digit.
+type portRelay struct{}
+
+func (portRelay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) (netip.AddrPort, bool) {
+	return netip.AddrPortFrom(netip.MustParseAddr("198.51.100.7"), 50000+hint.Port()%10), true
+}
+
+// With the relay on, each of a PT player's three sockets is shown its own relay address: the game connects
+// to a match from its second socket, and the reply must come back to that socket.
+func TestPTPlayerInfoSocketEach(t *testing.T) {
+	l, r, host, guest := ptSetup(t, portRelay{})
+	host.playerInfo = ptPlayer(t) // ports 61386, 61387, 61388
+	p, err := pt.DeserializePlayerInfo(l.memberData(host, guest, r.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []uint16{50006, 50007, 50008} {
+		if got := p.Addrs[i]; got != netip.AddrPortFrom(netip.MustParseAddr("198.51.100.7"), want) {
+			t.Errorf("entry %d: %v, want port %d", i, got, want)
+		}
+	}
+}

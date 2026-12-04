@@ -446,9 +446,28 @@ func (l *Lobby) ptPlayerInfoFor(p *pt.PlayerInfo, data []byte, subject, viewer *
 	c := *p
 	switch {
 	case l.Relay != nil:
+		// each entry is one of the subject's sockets, and gets the relay address standing for that
+		// socket: a reply must come back to the socket that sent, or the game's connection from its
+		// second or third socket (the one it joins a match from) never completes
 		c.ClearAddrs()
-		if a, ok := l.Relay.PeerAddr(subject.IP, p.Addrs[0], viewer.IP); ok {
-			c.SetAll(a)
+		var any netip.AddrPort
+		for i, a := range p.Addrs {
+			if a.Port() == 0 {
+				continue
+			}
+			if ra, ok := l.Relay.PeerAddr(subject.IP, a, viewer.IP); ok {
+				c.Addrs[i] = ra
+				if !any.IsValid() {
+					any = ra
+				}
+			}
+		}
+		if any.IsValid() {
+			for i, a := range p.Addrs {
+				if a.Port() != 0 && c.Addrs[i].Port() == 0 {
+					c.Addrs[i] = any
+				}
+			}
 		}
 	case sameRoom || inRoom(subject, viewer, groupID):
 		return data

@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,7 +15,12 @@ import (
 func newRelay(t *testing.T, cfg Config) *Relay {
 	t.Helper()
 	ln, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	base := ln.LocalAddr().(*net.UDPAddr).Port
+	// well past the free port found: Windows hands out ports in sequence, and the tests' game sockets
+	// (ports of their own, never relay ports) must not fall in the relay's range
+	base := ln.LocalAddr().(*net.UDPAddr).Port + 500
+	if base > 65000 {
+		base -= 2000
+	}
 	ln.Close()
 	if cfg.PortMin == 0 {
 		cfg.PortMin, cfg.PortMax = base, base+20
@@ -86,8 +92,12 @@ func TestOnlyPeers(t *testing.T) {
 	if _, _, ok := recv(a, 300*time.Millisecond); ok {
 		t.Fatal("forwarded between players who aren't in one room")
 	}
-	// an address the NAT service never saw
-	stranger, _ := game(t)
+	// an address the NAT service never saw (another host: a player's own other sockets are trusted)
+	stranger, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)})
+	if err != nil {
+		t.Skip("no 127.0.0.2 here:", err)
+	}
+	defer stranger.Close()
 	allow.Store(true)
 	stranger.WriteToUDPAddrPort([]byte("y"), A)
 	if _, _, ok := recv(a, 300*time.Millisecond); ok {
@@ -143,6 +153,9 @@ func TestExpiryAndCaps(t *testing.T) {
 }
 
 func TestRangeUsedUp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("any user can bind port 1 on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root can bind port 1")
 	}
@@ -163,5 +176,55 @@ func TestRelease(t *testing.T) {
 	r.Release(ra)
 	if e := r.Endpoints(); len(e) != 0 {
 		t.Fatalf("still open: %v", e)
+	}
+}
+
+// The game sends from several sockets and pings the NAT service from one: a reply must reach the socket
+// that sent, not the one that pinged.
+func TestOtherSockets(t *testing.T) {
+	r := newRelay(t, Config{})
+	a, ra := game(t)
+	a2, _ := game(t) // the same player's second socket, never seen by the NAT service
+	b, rb := game(t)
+	r.Observed(ra)
+	B, _ := r.Observed(rb)
+	a2.WriteToUDPAddrPort([]byte("hello"), B)
+	msg, from, ok := recv(b, time.Second)
+	if !ok || msg != "hello" {
+		t.Fatalf("not forwarded: %q", msg)
+	}
+	A, _ := r.PeerAddr("127.0.0.1", ra, "127.0.0.1")
+	if from == A || from == B {
+		t.Fatalf("the second socket shares a relay port: %s", from)
+	}
+	b.WriteToUDPAddrPort([]byte("reply"), from)
+	if msg, got, ok := recv(a2, time.Second); !ok || msg != "reply" || got != B {
+		t.Fatalf("reply to the second socket: %q from %s, ok %v", msg, got, ok)
+	}
+	if _, _, ok := recv(a, 200*time.Millisecond); ok {
+		t.Fatal("the reply went to the socket that pinged")
+	}
+}
+
+// A socket the player's own data names gets its relay port before it sends anything.
+func TestPeerAddrOwnSocket(t *testing.T) {
+	r := newRelay(t, Config{})
+	a2, ra2 := game(t)
+	b, rb := game(t)
+	B, _ := r.Observed(rb)
+	A2, ok := r.PeerAddr("127.0.0.1", ra2, "127.0.0.1")
+	if !ok || A2 == B {
+		t.Fatalf("PeerAddr for an own socket: %s %v", A2, ok)
+	}
+	if again, _ := r.PeerAddr("127.0.0.1", ra2, "127.0.0.1"); again != A2 {
+		t.Fatalf("another port the second time: %s", again)
+	}
+	b.WriteToUDPAddrPort([]byte("to a2"), A2)
+	if msg, from, ok := recv(a2, time.Second); !ok || msg != "to a2" || from != B {
+		t.Fatalf("%q from %s", msg, from)
+	}
+	// a relay address is never taken for a socket
+	if got, _ := r.PeerAddr("127.0.0.1", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), B.Port()), "127.0.0.1"); got != B {
+		t.Fatalf("a relay port hint: %s", got)
 	}
 }
