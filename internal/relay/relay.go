@@ -286,7 +286,19 @@ func (r *Relay) forward(dst *endpoint) {
 		start := time.Now()
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		r.mu.Lock()
+		// Look up the source first by exact IP:port. If that misses (the game
+		// uses a different source port than the NAT ping registered), fall back
+		// to any endpoint whose IP matches — the port the game sends from can
+		// differ from the port its NAT ping came from.
 		src := r.byReal[from]
+		if src == nil {
+			for _, e := range r.byReal {
+				if e.real.Addr() == from.Addr() {
+					src = e
+					break
+				}
+			}
+		}
 		ok := src != nil && src != dst && !r.closed
 		var out *net.UDPConn
 		if ok {
