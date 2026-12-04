@@ -66,11 +66,11 @@ func ProxyJoinWaitModule(req *Message, user, ip string, port int) *Message {
 // Friend statuses of UPDATEFRIEND. The game keeps (status == 1) per friend (0x00b210f0) and draws such a
 // friend disabled (0x009d7610); 10 marks a friend in a room, which enables Join (same as Chaos Theory).
 //
-// Pandora Tomorrow PC shows a friend sent status 0 as offline, and one sent 10 as online. 10 reads as
-// flags 0x02 | 0x08 (online, in a game), so online is 2. UBIGS_FRIEND_ONLINE, UBIGS_FRIEND_OFFLINE and
-// UBIGS_FRIEND_JOINABLE change the values for testing.
+// Pandora Tomorrow PC shows a friend sent status 0 or 2 as offline, 8 as online and 10 as playing (LAN
+// tests: 2 drew "Status OffLine", 8 the online icon). 10 is flags 0x08 | 0x02 (online, in a game).
+// UBIGS_FRIEND_ONLINE, UBIGS_FRIEND_OFFLINE and UBIGS_FRIEND_JOINABLE change the values for testing.
 var (
-	FriendOnline   = envStatus("UBIGS_FRIEND_ONLINE", 2)
+	FriendOnline   = envStatus("UBIGS_FRIEND_ONLINE", 8)
 	FriendOffline  = envStatus("UBIGS_FRIEND_OFFLINE", 1)
 	FriendJoinable = envStatus("UBIGS_FRIEND_JOINABLE", 10)
 )

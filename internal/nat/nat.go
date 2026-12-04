@@ -209,7 +209,7 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 		// a game whose connection closed still pings: nothing to answer over, but its relay port stays
 		r.until = now.Add(RetiredTimeout)
 		if s.Relay != nil {
-			if r.public.IsValid() && r.public != from {
+			if r.public.IsValid() && r.public != from && r.public.Addr() != from.Addr() {
 				s.Relay.Release(r.public)
 			}
 			s.Relay.Observed(from)
@@ -222,9 +222,12 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 	c.Public = from
 	told := from
 	if s.Relay != nil {
-		// one relay port per client: a ping with its id from another address (the game's mapping
-		// changed, or a forged source) moves the port instead of claiming one more
-		if old.IsValid() && old != from {
+		// a ping with its id from another IP (the game's mapping changed, or a forged source) moves the
+		// relay port instead of claiming one more. Another port on the same IP is another socket of the
+		// same game: Pandora Tomorrow pings with one id from the socket it joined a room with and from the
+		// one it hosts with, every 25 s each, and moving the port each time closed the port its room was
+		// advertised at (LAN test: 9001, 9004, 9005 ... 9018 in four minutes). Each keeps its port.
+		if old.IsValid() && old != from && old.Addr() != from.Addr() {
 			s.Relay.Release(old)
 		}
 		// every ping keeps the player's relay port

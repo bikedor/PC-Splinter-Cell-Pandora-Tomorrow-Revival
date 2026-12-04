@@ -246,3 +246,20 @@ func FuzzPacket(f *testing.F) {
 		s.HandlePacket(b, game, time.Now())
 	})
 }
+
+// Pings with one id from two sockets of the same IP (Pandora Tomorrow's guest and host sockets) keep a
+// relay port each instead of moving one back and forth.
+func TestPingsFromTwoSockets(t *testing.T) {
+	s := newServer()
+	r := portsRelay{}
+	s.Relay = r
+	id := connect(t, s, time.Unix(0, 0))
+	other := netip.AddrPortFrom(gamePort.Addr(), 62324)
+	for i := range 4 {
+		s.HandlePacket(ping(id), gamePort, time.Unix(int64(1+2*i), 0))
+		s.HandlePacket(ping(id), other, time.Unix(int64(2+2*i), 0))
+	}
+	if !r[gamePort] || !r[other] || len(r) != 2 {
+		t.Fatalf("relay ports %v", r)
+	}
+}

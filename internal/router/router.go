@@ -3,6 +3,7 @@
 package router
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -227,11 +228,14 @@ func (r *Router) updateFriend(a accounts.Account) *gsm.Message {
 	return gsm.UpdateFriend(a.Name, status, game)
 }
 
-// fillInvite fills in the room of a game invite. The invite is [u32 16, 16 bytes]: [command, 1, lobby,
-// room] in Chaos Theory. Pandora Tomorrow starts its game as soon as the room is made and calls its room
-// 0 from then on, so it sends the invite all zeros and the friend's game finds no room ("Server is no
-// more available"). When the room part is empty, the server writes the sender's lobby and room into it.
-// r.mu is held.
+// fillInvite writes the sender's room into a game invite. The invite is [u32 16, 16 bytes]. Pandora
+// Tomorrow writes the room part as [1, lobby, room, 0] (u32 LE each; a guest inviting from lobby 1 room
+// 1000 sent 01 00 00 00 01 00 00 00 e8 03 00 00 00 00 00 00), but not reliably: its host calls its room
+// 0 once the game is started, which is as soon as the room is made, so a first host's invite comes all
+// zeros ("Server is no more available" on the friend's side), and a host who was a guest before sends
+// the room it was a guest in (LAN test: dorian hosting room 1001 invited to 1000; the friend got no
+// prompt). So whenever the sender is in a room and the invite has that layout or is empty, the server
+// writes the sender's current lobby and room into it. r.mu is held.
 func (r *Router) fillInvite(c *client, payload dl.Value) dl.Value {
 	parts, ok := payload.List()
 	if !ok || len(parts) != 2 || r.PlayerGroup == nil || c.account == nil {
@@ -241,19 +245,25 @@ func (r *Router) fillInvite(c *client, payload dl.Value) dl.Value {
 	if !ok || len(data) != 16 {
 		return payload
 	}
-	for _, b := range data[4:] {
-		if b != 0 {
-			return payload
-		}
+	first, last := binary.LittleEndian.Uint32(data[0:]), binary.LittleEndian.Uint32(data[12:])
+	empty := true
+	for _, b := range data {
+		empty = empty && b == 0
+	}
+	if !empty && (first != 1 || last != 0) {
+		return payload
 	}
 	lobby, room, ok := r.PlayerGroup(c.account.Name)
 	if !ok || room == 0 {
 		return payload
 	}
-	out := append([]byte(nil), data...)
-	binary.LittleEndian.PutUint32(out[4:], 1)
-	binary.LittleEndian.PutUint32(out[8:], uint32(lobby))
-	binary.LittleEndian.PutUint32(out[12:], uint32(room))
+	out := make([]byte, 16)
+	binary.LittleEndian.PutUint32(out[0:], 1)
+	binary.LittleEndian.PutUint32(out[4:], uint32(lobby))
+	binary.LittleEndian.PutUint32(out[8:], uint32(room))
+	if bytes.Equal(out, data) {
+		return payload
+	}
 	r.WMLog.Infof("invite from %s: filled in lobby %d room %d", c.username, lobby, room)
 	return dl.L(parts[0], dl.B(out))
 }
