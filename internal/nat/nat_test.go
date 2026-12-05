@@ -3,6 +3,7 @@ package nat
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"strconv"
 	"testing"
@@ -261,5 +262,115 @@ func TestPingsFromTwoSockets(t *testing.T) {
 	}
 	if !r[gamePort] || !r[other] || len(r) != 2 {
 		t.Fatalf("relay ports %v", r)
+	}
+}
+
+// A steered game gets a PORT_ID for the relay port; its first ping there is answered with a PORT_ID
+// back to this service, later ones with a bare ACK (or the game drops its NAT connection).
+func TestSteer(t *testing.T) {
+	g, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(game))
+	if err != nil {
+		t.Skipf("cannot bind %s: %v", game, err)
+	}
+	defer g.Close()
+	conn, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	defer conn.Close()
+	s := newServer()
+	s.conn = conn
+	now := time.Now()
+	id := connect(t, s, now)
+	s.HandlePacket(ping(id), gamePort, now) // the address
+	read := func() []byte {
+		buf := make([]byte, 2048)
+		g.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := g.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatal("nothing sent to the game")
+		}
+		return buf[:n]
+	}
+	portID := func(b []byte) string {
+		seg, err := srp.Parse(b)
+		if err != nil || seg.Msg == nil {
+			t.Fatalf("not a message: %x", b)
+		}
+		return seg.Msg.Data.String()
+	}
+	if s.Steer(netip.MustParseAddrPort("127.0.0.1:9999"), 9002) {
+		t.Fatal("steered a socket with no NAT connection")
+	}
+	if !s.Steer(gamePort, 9002) {
+		t.Fatal("not steered")
+	}
+	want := "['2', ['1', '" + strconv.Itoa(int(int32(id))) + "', '9002']]"
+	if got := portID(read()); got != want {
+		t.Fatalf("steer %s, want %s", got, want)
+	}
+	if !s.Ping(ping(id), gamePort, 9002) {
+		t.Fatal("the steered ping was not taken")
+	}
+	want = "['2', ['1', '" + strconv.Itoa(int(int32(id))) + "', '7781']]"
+	if got := portID(read()); got != want {
+		t.Fatalf("after the steered ping %s, want %s", got, want)
+	}
+	if !s.Ping(ping(id), gamePort, 9002) {
+		t.Fatal("ping not taken")
+	}
+	if b := read(); len(b) != srp.HeaderSize {
+		t.Fatalf("a later ping got %x, want a bare ACK", b)
+	}
+	if s.Ping(ping(id^1), gamePort, 9002) || s.Ping([]byte("data"), gamePort, 9002) {
+		t.Fatal("took a datagram that is not a ping of the service")
+	}
+}
+
+// A ping here goes to a relay port next when the relay says one is cold.
+func TestPingRotates(t *testing.T) {
+	s := newServer()
+	var next uint16 = 9003
+	s.NextPing = func(host netip.AddrPort, natAge time.Duration) uint16 { return next }
+	now := time.Unix(0, 0)
+	id := connect(t, s, now)
+	s.HandlePacket(ping(id), gamePort, now) // the address
+	out, _ := s.HandlePacket(ping(id), gamePort, now.Add(25*time.Second))
+	if len(out) != 1 {
+		t.Fatal("no answer")
+	}
+	seg, err := srp.Parse(out[0].Data)
+	if err != nil || seg.Msg == nil {
+		t.Fatalf("ping answered with %x, want a PORT_ID", out[0].Data)
+	}
+	if got, want := seg.Msg.Data.String(), "['2', ['1', '"+strconv.Itoa(int(int32(id)))+"', '9003']]"; got != want {
+		t.Fatalf("PORT_ID %s, want %s", got, want)
+	}
+	next = 0
+	out, _ = s.HandlePacket(ping(id), gamePort, now.Add(50*time.Second))
+	if len(out) != 1 || len(out[0].Data) != srp.HeaderSize {
+		t.Fatal("no bare ACK when nothing is cold")
+	}
+}
+
+// A quiet connection gets a bare ACK every KeepAliveEvery, so the game does not drop it.
+func TestKeepAlive(t *testing.T) {
+	s := newServer()
+	id := connect(t, s, time.Unix(0, 0))
+	s.HandlePacket(ping(id), gamePort, time.Unix(1, 0))
+	if p := s.KeepAlive(time.Unix(1, 0).Add(KeepAliveEvery - time.Second)); len(p) != 0 {
+		t.Fatalf("%d keepalives before the connection was quiet", len(p))
+	}
+	at := time.Unix(1, 0).Add(KeepAliveEvery)
+	p := s.KeepAlive(at)
+	if len(p) != 1 {
+		t.Fatalf("%d keepalives for a quiet connection, want 1", len(p))
+	}
+	h, err := srp.ParseHeader(p[0].Data)
+	if err != nil || !h.Has(srp.FlagACK) || h.Seg != 0xFFFF || len(p[0].Data) != srp.HeaderSize {
+		t.Fatalf("keepalive %x is not a bare ACK", p[0].Data)
+	}
+	if p := s.KeepAlive(at.Add(time.Second)); len(p) != 0 {
+		t.Fatal("a second keepalive right after the first")
+	}
+	if p := s.KeepAlive(at.Add(KeepAliveEvery)); len(p) != 1 {
+		t.Fatal("no keepalive a period later")
 	}
 }

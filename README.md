@@ -33,7 +33,9 @@ Players only need to add one line to their hosts file. The game discovers every 
 
 **Working over LAN** (two PCs, same network): login, CD key check, lobby list, create/join a room, start a match, play a map, return to lobby.
 
-**Internet play** — the relay mode (`--relay`) rewrites the host and player addresses in PT's room and player info blobs to relay addresses, so players behind NAT can reach each other. No internet match has been played yet; LAN only is confirmed working.
+**Working over the internet** (tested December 2026 on a Windows VPS): two players in different places, one of them on a VPN, played 25+ matches through the relay with either player hosting. Joining, team swaps, Revenge rounds, returning to the room and returning to the lobby all work. Nobody needs port forwarding. See [Internet play](#internet-play).
+
+Not tested yet: two players behind the same router (one household) in a match with an outside player.
 
 **Ladder** — the ranking and "my stats" screens are answered, but match results are not recorded yet. Every player shows level 1 and 0 points.
 
@@ -57,6 +59,8 @@ Players only need to add one line to their hosts file. The game discovers every 
 - **Ladder queries** — answers PT's column-based ladder queries (the reply format matches the Chaos Theory revival server).
 - **Key exchange** — step 2 sends no reply unless `UBIGS_KE2_REPLY=1`.
 - **Bad sender/receiver frames** — a GS frame whose only fault is an unknown sender or receiver byte is logged (with passwords and key data redacted) and skipped instead of dropping the player.
+- **Relay for internet play** (`internal/relay`, on by default) — every player's game traffic goes through the server's UDP ports, so nobody needs port forwarding. Details in [Internet play](#internet-play).
+- **NAT service steering** (`internal/nat`) — the server tells a host's game which relay port to ping next, which opens the host's router for that port. The NAT connection is kept alive while a player is idle, and SRP segment numbers wrap at 20 like the game expects.
 - **CRLF safety** — `servers.ini` parsing uses CRLF-safe regexes (safe on Windows checkouts).
 
 ---
@@ -108,7 +112,31 @@ Replace `192.168.1.100` with your server's IP. That is the only change players n
 
 **No hosts file (recommended for public servers):** instead of the hosts entry, players copy `dinput8.dll` and `server.ini` from `game-patches/server-redirect` into the game's `System` folder and put the server's IP or domain in `server.ini`. No admin rights needed. See `game-patches/server-redirect/README.md`.
 
-**For a server on the internet**, set `--host` to its public IP address instead of a LAN IP.
+**For a server on the internet**, set `--host` to its public IP address instead of a LAN IP, and see [Internet play](#internet-play).
+
+---
+
+## Internet play
+
+The relay is on by default (`--relay=false` turns it off). The server rewrites the addresses in PT's room and player info so every player sees the others at the server's address, and forwards their game traffic between UDP ports 9000-9999 (`--relay-ports`). Nobody needs port forwarding, and no player sees another player's IP address.
+
+**Server ports** — open these on the server's firewall (and on the VPS provider's firewall, if it has one):
+
+| Protocol | Ports |
+|---|---|
+| TCP | 80, 7777, 7779, 7782-7785 |
+| UDP | 7780, 7781, 9000-9999 |
+
+**How a host is reached** — a home router or VPN only lets in UDP from addresses the PC has sent to recently. The host's game pings the server's NAT port every 25 seconds, and the server uses those pings:
+- A player's first connection to a host goes out from the NAT port, which the host has just pinged.
+- Once someone has joined, the server asks the host's game to ping a spare relay port with every ping, so the next connection (match start, Revenge, back to the room, another player joining) finds it open and gets in at once.
+- PT opens each new connection from a different socket, so each one gets its own relay port and the host never mistakes it for an earlier one.
+
+**Player setup**
+- **Allow the game through Windows Firewall on both Private and Public networks.** Windows usually treats a VPN connection as Public. With Public blocked, a host on a VPN only answers a new connection after its next ping (up to 25 seconds), and the joiner gets "The game session is no longer available". Fix: Windows Security → Firewall & network protection → Allow an app through firewall → tick Private and Public for the game.
+- **Restart the game after the server restarts.** The game keeps its old NAT connection, which the restarted server doesn't know, and creating a room fails with "NAT resolution failed".
+
+**Reading the log** — each connection through the relay logs `connection A -> B starts (...)`, then `answered after ...` when the other side replies. A `has had no answer for Ns` warning means the host isn't getting or answering it. At every match start the log lists each player's relay connections.
 
 ---
 
@@ -139,7 +167,7 @@ Each run writes two files to a `logs` folder next to the exe:
 
 Change the folder with `--log-dir <path>` (or `UBIGS_LOG_DIR`), or disable logging with `--log-dir off`.
 
-**When reporting a problem, attach the `-full.log`.**
+**When reporting a problem, attach the `-full.log`.** For a connection problem in an internet match, a packet capture from the host's PC (Wireshark) also helps.
 
 ---
 

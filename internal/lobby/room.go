@@ -64,6 +64,8 @@ type room struct {
 	ptInfo *pt.RoomInfo
 	// matchID is the rated match being played, 0 for none
 	matchID int
+	// started is when the match being played started, zero once it finished (for the leave-after-start log)
+	started time.Time
 	// left are the names of the players who left the room lately (the host announces them), and when
 	left map[string]time.Time
 }

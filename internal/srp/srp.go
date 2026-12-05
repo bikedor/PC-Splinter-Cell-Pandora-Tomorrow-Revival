@@ -124,6 +124,9 @@ func FlagNames(flags uint16) string {
 	return strings.Join(names, "+")
 }
 
+// SegmentWrap is where the numbers of the segments this side sends wrap.
+const SegmentWrap = 20
+
 // Conn is the server's state of an SRP connection.
 type Conn struct {
 	ChecksumInit uint16
@@ -152,7 +155,10 @@ func (c *Conn) Respond(req *Segment, msg []byte) []byte {
 	if req != nil && req.Header.Has(FlagSYN) {
 		h.Flags |= FlagSYN
 	}
-	c.SegmentID++
+	// the game's receive ring has 20 slots indexed by segment number (twice the window tail of 10 this
+	// side announces): segments numbered 20 and up are dropped, so the numbers wrap at 20 (found on the
+	// Chaos Theory server: hosts ignored everything after ~11 NAT steers in a login)
+	c.SegmentID = (c.SegmentID + 1) % SegmentWrap
 	out := h.Bytes()
 	switch {
 	case msg != nil:

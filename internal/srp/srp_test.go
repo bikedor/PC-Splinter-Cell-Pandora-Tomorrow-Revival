@@ -57,3 +57,17 @@ func FuzzParse(f *testing.F) {
 		Checksum(b)
 	})
 }
+
+// The game's receive ring has 20 slots: the numbers of segments sent wrap at 20.
+func TestSegmentsWrap(t *testing.T) {
+	var c Conn
+	for i := 0; i < 45; i++ {
+		h, err := ParseHeader(c.Respond(nil, []byte("x")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := uint16(i % SegmentWrap); h.Seg != want {
+			t.Fatalf("segment %d numbered %d, want %d", i, h.Seg, want)
+		}
+	}
+}

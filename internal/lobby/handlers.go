@@ -4,6 +4,7 @@ import (
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/accounts"
 	"net/netip"
 	"strconv"
+	"time"
 
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/dl"
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/gsm"
@@ -281,6 +282,8 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 		l.matches[m.ID] = m
 		r.matchID = m.ID
 		l.Log.Infof("rated match %d started in room %d", m.ID, r.id)
+		r.started = time.Now()
+		l.logConnections(r, members)
 		return res, func() {
 			for _, member := range l.roomMembers(r.id) {
 				l.send(member, gsm.LobbyMatchStarted, dl.List{dl.S(strconv.Itoa(id)), dl.S(strconv.Itoa(m.ID))})
@@ -344,6 +347,7 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 			final = dl.List{dl.S(strconv.Itoa(m.ID)), dl.S(gsm.ResultFail), dl.Strs("0")}
 		}
 		m.settle(c)
+		r.started = time.Time{} // a player leaving now is going back to the lobby, not dropped
 		l.Log.Infof("rated match %d finished: %v", m.ID, final)
 		if l.Results != nil {
 			l.Results.MatchFinished(m)
@@ -361,6 +365,12 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 
 	case gsm.LobbyGameConnected, gsm.LobbyPlayerMatchStarted:
 		// notifications, no reply
+		return nil, nil, nil
+
+	case gsm.LobbyPlayerBan, gsm.LobbyPlayerUnban:
+		// notifications, no reply: on the Chaos Theory server the game sent UNBAN with every invite, and
+		// answering it left a stray reply in the game's queue
+		l.Log.Infof("%s from %s: %v (not answered)", sub, c.username, args)
 		return nil, nil, nil
 	}
 	return nil, nil, bad("no request handler for %s lobby message", sub)

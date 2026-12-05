@@ -227,6 +227,8 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 		s.lobby.Relay = r
 		s.lobby.Left = r.Forget
 		s.nat.Relay = r
+		r.Steer, r.Ping = s.nat.Steer, s.nat.Ping
+		s.nat.NextPing = r.NextPing
 		log.Infof("relay on: game traffic goes through UDP ports %d-%d", cfg.RelayMin, cfg.RelayMax)
 	}
 
@@ -255,6 +257,9 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 	cdkeyConn, natConn := s.udp[0], s.udp[1]
 	s.wg.Add(2)
 	go func() { defer s.wg.Done(); cdkey.Serve(cdkeyConn, log.With("cdkey")) }()
+	if s.relay != nil {
+		s.relay.SetNATConn(natConn)
+	}
 	go func() { defer s.wg.Done(); s.nat.Serve(natConn) }()
 	log.Infof("CD key is listening on UDP port %d", e.Ports.CDKey)
 	log.Infof("NAT is listening on UDP port %d", e.Ports.NAT)

@@ -18,8 +18,16 @@ import (
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/srp"
 )
 
-// ClientTimeout is how long a silent client is kept (the game gives up after 120 s).
-const ClientTimeout = 150 * time.Second
+// ClientTimeout is how long a silent client is kept. The game keeps its NAT connection open while it
+// is online, silent when it isn't hosting, and uses it again when it next hosts (2026-12-04: a player
+// who had joined a room hosted one 16 minutes later; the client had been dropped after 150 s, his pings
+// went unknown and his game said "NAT resolution failed"). KeepAlive keeps the game's side open too.
+const ClientTimeout = 3 * time.Hour
+
+// KeepAliveEvery is how often a quiet connection gets a bare ACK, so the game, which drops its NAT
+// connection after 120 s without anything from the service (it closed one at exactly 120 s,
+// 2026-12-04 17:48:54), keeps it.
+const KeepAliveEvery = 30 * time.Second
 
 // RetiredTimeout is how long the ping id of a closed connection stays valid. Pandora Tomorrow closes its
 // NAT connection (FIN) when it leaves a game, keeps pinging with the id it was given, and on its next
@@ -45,6 +53,22 @@ type Relay interface {
 	Release(real netip.AddrPort)
 }
 
+// hostData is the relay's hook for game data that reaches the NAT port (see the relay package).
+type hostData interface {
+	HostData(data []byte, from netip.AddrPort) bool
+}
+
+// isPing reports whether data is a ping with a ping id the service gave out.
+func (s *Server) isPing(data []byte, now time.Time) bool {
+	if len(data) != 4 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := binary.BigEndian.Uint32(data)
+	return s.findPing(id) != nil || s.retiredPing(id, now) != nil
+}
+
 // Client is a game's NAT connection.
 type Client struct {
 	Addr   netip.AddrPort // the SRP connection
@@ -55,8 +79,32 @@ type Client struct {
 	// game leaves unasked-for ones in its receive buffer (536 bytes), which fills up and stalls the link
 	pending  bool
 	lastSeen time.Time
+	// steered is set while the game was told to ping a relay port (see Steer): its first ping there
+	// points it back here
+	steered bool
+	// pingedHere is the last ping that reached this service's port (not a relay port)
+	pingedHere time.Time
 	// Public is the address the game's last ping came from.
 	Public netip.AddrPort
+	// kept is the last keepalive sent
+	kept time.Time
+	// here are the game's sockets that pinged this service's port
+	here map[netip.AddrPort]bool
+	// steers counts the PORT_IDs sent to move its pings (the PS2 Chaos Theory game ignored every one
+	// after the 11th of a login); warnedSym is set once a steered ping came from a public port none of
+	// its sockets pings this service from
+	steers    int
+	warnedSym bool
+}
+
+// steer notes a PORT_ID sent to move the game's pings, and logs the count at 11 and every 10 after,
+// so a game that stops following them shows next to the number it got. s.mu is held.
+func (s *Server) steer(c *Client) {
+	c.steers++
+	if c.steers == 11 || (c.steers > 11 && c.steers%10 == 1) {
+		s.Log.Infof("%s has been sent %d PORT_IDs on this NAT connection (the PS2 game ignored them after 11)",
+			c.Addr, c.steers)
+	}
 }
 
 // Server is the NAT service.
@@ -66,8 +114,12 @@ type Server struct {
 	MaxClients int
 	MaxPerIP   int
 	Relay      Relay // nil: relay off
+	// NextPing gives the relay port a host socket should ping next to keep it open, 0 for this port
+	// (see the relay package); nil: pings stay here.
+	NextPing func(host netip.AddrPort, natAge time.Duration) uint16
 
 	mu      sync.Mutex
+	conn    *net.UDPConn // the service's socket, once serving
 	clients []*Client
 	retired map[netip.AddrPort]*retiredID // by the closed connection's address
 }
@@ -220,6 +272,12 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 	c.lastSeen = now
 	old := c.Public
 	c.Public = from
+	if c.here == nil {
+		c.here = map[netip.AddrPort]bool{}
+	}
+	if len(c.here) < 16 {
+		c.here[from] = true
+	}
 	told := from
 	if s.Relay != nil {
 		// a ping with its id from another IP (the game's mapping changed, or a forged source) moves the
@@ -238,7 +296,20 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 		}
 		told = a
 	}
+	natAge := now.Sub(c.pingedHere)
+	c.pingedHere = now
 	if !c.pending {
+		// a relay port players reach this socket from that is going cold gets the next ping
+		if s.NextPing != nil && c.natReq != nil {
+			if port := s.NextPing(from, natAge); port != 0 {
+				if msg, err := natReply(c.natReq, msgPortID, c.pingID, int(port)); err == nil {
+					c.steered = true
+					s.steer(c)
+					s.Log.Debugf("-> %s PORT_ID: ping relay port %d next (keeps it open)", c.Addr, port)
+					return []Packet{{c.srp.Respond(nil, msg), c.Addr}}, nil
+				}
+			}
+		}
 		// already answered: a bare ACK keeps the connection alive (the game drops it after 120 s)
 		return []Packet{{c.srp.Ack(), c.Addr}}, nil
 	}
@@ -312,6 +383,98 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 	return out, nil
 }
 
+// Steer sends the game whose socket's pings come from host an unasked-for PORT_ID naming port, so
+// the socket pings that port (with its ping id) and its router lets datagrams from it in. The relay
+// uses it to give a second connection to a host an address of its own (see the relay package). It
+// reports whether the game has a NAT connection to send it over.
+func (s *Server) Steer(host netip.AddrPort, port uint16) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var c *Client
+	for _, o := range s.clients {
+		if o.natReq != nil && o.Public == host && (c == nil || o.lastSeen.After(c.lastSeen)) {
+			c = o
+		}
+	}
+	if c == nil || s.conn == nil {
+		return false
+	}
+	msg, err := natReply(c.natReq, msgPortID, c.pingID, int(port))
+	if err != nil {
+		return false
+	}
+	s.steer(c)
+	s.Log.Debugf("-> %s PORT_ID: ping port %d", c.Addr, port)
+	s.conn.WriteToUDPAddrPort(c.srp.Respond(nil, msg), c.Addr)
+	c.steered = true
+	return true
+}
+
+// Ping handles a ping that reached a relay port instead of this service (a steered socket): it counts
+// like one here. It reports whether data was a ping with an id the service gave out.
+func (s *Server) Ping(data []byte, from netip.AddrPort, port uint16) bool {
+	now := time.Now()
+	if !s.isPing(data, now) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Log.Debugf("<- %s PING (at a relay port)", from)
+	c := s.findPing(binary.BigEndian.Uint32(data))
+	if c == nil || s.conn == nil {
+		return true
+	}
+	c.lastSeen = now
+	// a router that gives each server port its own public port (symmetric NAT, often carrier-grade NAT
+	// on mobile networks) sends the steered ping from a public port none of the game's sockets pings
+	// this service from; players' datagrams to the host then go to the wrong public port
+	if c.steered && !c.here[from] && !c.warnedSym {
+		for a := range c.here {
+			if a.Addr() == from.Addr() {
+				c.warnedSym = true
+				s.Log.Warnf("%s pinged relay port %d from public port %d, but pings this service from %v: its "+
+					"router gives each server port its own public port (symmetric or carrier-grade NAT), and "+
+					"players will not get into its rooms through the relay; it should host from another network",
+					c.Addr, port, from.Port(), a)
+				break
+			}
+		}
+	}
+	// answered like any ping, or the game drops its NAT connection after 120 s (2026-12-04: it did,
+	// two minutes after it was steered, and it could not be steered again)
+	if !c.steered {
+		s.conn.WriteToUDPAddrPort(c.srp.Ack(), c.Addr)
+		return true
+	}
+	// the relay port is open now: the next ping goes to the coldest port the host is reached from, or
+	// back here (it kept pinging a steered port after that port was freed, 2026-12-04, and its router
+	// closed this port for it)
+	next := uint16(0)
+	if s.NextPing != nil {
+		next = s.NextPing(from, now.Sub(c.pingedHere))
+	}
+	if next == port {
+		s.conn.WriteToUDPAddrPort(c.srp.Ack(), c.Addr)
+		return true
+	}
+	target := int(next)
+	if next == 0 {
+		target = s.Port
+		c.steered = false
+	}
+	msg, err := natReply(c.natReq, msgPortID, c.pingID, target)
+	if err != nil {
+		s.conn.WriteToUDPAddrPort(c.srp.Ack(), c.Addr)
+		return true
+	}
+	if next != 0 {
+		s.steer(c)
+	}
+	s.Log.Debugf("-> %s PORT_ID: ping port %d next", c.Addr, target)
+	s.conn.WriteToUDPAddrPort(c.srp.Respond(nil, msg), c.Addr)
+	return true
+}
+
 // RemoveSilent drops the clients nothing came from for ClientTimeout.
 func (s *Server) RemoveSilent(now time.Time) {
 	s.mu.Lock()
@@ -333,6 +496,28 @@ func (s *Server) RemoveSilent(now time.Time) {
 	s.clients = kept
 }
 
+// KeepAlive returns a bare ACK for every connection nothing has come from or gone to for
+// KeepAliveEvery.
+func (s *Server) KeepAlive(now time.Time) []Packet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Packet
+	for _, c := range s.clients {
+		if c.natReq == nil {
+			continue // not connected yet
+		}
+		last := c.lastSeen
+		if c.kept.After(last) {
+			last = c.kept
+		}
+		if now.Sub(last) >= KeepAliveEvery {
+			c.kept = now
+			out = append(out, Packet{c.srp.Ack(), c.Addr})
+		}
+	}
+	return out
+}
+
 // Clients returns the number of clients.
 func (s *Server) Clients() int {
 	s.mu.Lock()
@@ -342,6 +527,9 @@ func (s *Server) Clients() int {
 
 // Serve runs the service on the socket until it is closed.
 func (s *Server) Serve(conn *net.UDPConn) {
+	s.mu.Lock()
+	s.conn = conn
+	s.mu.Unlock()
 	buf := make([]byte, 2048)
 	last := time.Now()
 	for {
@@ -350,6 +538,9 @@ func (s *Server) Serve(conn *net.UDPConn) {
 		now := time.Now()
 		if now.Sub(last) >= time.Second {
 			s.RemoveSilent(now)
+			for _, p := range s.KeepAlive(now) {
+				conn.WriteToUDPAddrPort(p.Data, p.To)
+			}
 			last = now
 		}
 		if err != nil {
@@ -371,6 +562,10 @@ func (s *Server) Serve(conn *net.UDPConn) {
 					s.Log.Errorf("bad packet from %s: internal error %v", from, r)
 				}
 			}()
+			// game data a host sends back to this port for a joiner the relay delivered from it
+			if hd, ok := s.Relay.(hostData); ok && !s.isPing(buf[:n], now) && hd.HostData(buf[:n], from) {
+				return
+			}
 			packets, err := s.HandlePacket(buf[:n], from, now)
 			if err != nil {
 				s.Log.Warnf("bad packet from %s: %v", from, err)

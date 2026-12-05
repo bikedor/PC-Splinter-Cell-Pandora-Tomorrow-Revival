@@ -51,6 +51,60 @@ type Relay interface {
 	PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) (netip.AddrPort, bool)
 }
 
+// relayReport is a Relay that can describe a player's relay connections for the log.
+type relayReport interface {
+	Describe(ip string) string
+}
+
+// LeaveAfterStart: a player who leaves a room this soon after its match started most likely failed to
+// connect to the host for the new map, which the log says.
+const LeaveAfterStart = 60 * time.Second
+
+// connections describes a player's relay connections, or "" without a relay.
+func (l *Lobby) connections(c *client) string {
+	if rr, ok := l.Relay.(relayReport); ok {
+		return rr.Describe(c.IP)
+	}
+	return "no relay"
+}
+
+// logConnections logs every room member's relay connections when a match starts, so a player whose
+// connection for the new map never reached the host shows in the log next to the start.
+func (l *Lobby) logConnections(r *room, members []*client) {
+	if _, ok := l.Relay.(relayReport); !ok {
+		return
+	}
+	for _, m := range members {
+		l.Log.Infof("match start in room %d: %s's relay connections: %s", r.id, m.username, l.connections(m))
+	}
+}
+
+// relaySockets is a Relay that can tell whether a real socket has a relay port.
+type relaySockets interface {
+	HasSocket(real netip.AddrPort) bool
+}
+
+// ptHostHint is the address that picks a PT host's relay port: its hosting socket (the room info's
+// local port, at the host's public address) when that socket has one. The address the game puts in
+// its room info is the one the NAT service told it, which is the relay port of whichever of its
+// sockets pinged first: a game that had joined a room before pings from that joining socket too, and
+// its room was advertised at that socket's port (2026-12-04: joiners reached the old socket, not the
+// game's host socket, and got "game no longer available").
+func (l *Lobby) ptHostHint(host *client, info *pt.RoomInfo) netip.AddrPort {
+	rs, ok := l.Relay.(relaySockets)
+	if !ok || info.LocalPort == 0 {
+		return info.Addr()
+	}
+	ip, err := netip.ParseAddr(host.IP)
+	if err != nil {
+		return info.Addr()
+	}
+	if own := netip.AddrPortFrom(ip.Unmap(), info.LocalPort); rs.HasSocket(own) {
+		return own
+	}
+	return info.Addr()
+}
+
 // Results receives the results of finished rated matches.
 type Results interface {
 	MatchFinished(m *Match)
@@ -510,6 +564,20 @@ func (l *Lobby) master(r *room) *client {
 	return nil
 }
 
+// hostOf is the room's host for the addresses shown to others: its master, or the creator until it has
+// joined. A room is announced the moment it is created, before its creator joins it, and that NEW_GROUP
+// went out with the host's real addresses (2026-12-04: the other player pinged the host's own address,
+// got no answer and never listed the room).
+func (l *Lobby) hostOf(r *room) *client {
+	if m := l.master(r); m != nil {
+		return m
+	}
+	if r.creator != nil && r.creator.username == r.master {
+		return r.creator
+	}
+	return nil
+}
+
 // roomList is the room's data as the viewer sees it, with its group info rebuilt from the room info.
 func (l *Lobby) roomList(r *room, viewer *client) dl.Value {
 	if r.ptInfo != nil {
@@ -552,7 +620,7 @@ func (l *Lobby) relayView(r *room, src *h5.RoomInfo, viewer *client) *h5.RoomInf
 		c.PlayerInfos[i] = l.playerInfoFor(p, l.entryOwner(r, p), viewer, r.id)
 	}
 	c.HostIP.IP = [4]byte{}
-	master := l.master(r)
+	master := l.hostOf(r)
 	if master != nil && viewer != nil {
 		if master == viewer {
 			c.HostIP = src.HostIP
@@ -569,13 +637,13 @@ func (l *Lobby) relayView(r *room, src *h5.RoomInfo, viewer *client) *h5.RoomInf
 // unchanged (r.groupInfo is kept as the host last sent it). With the relay on, everyone but the host
 // is shown relay addresses instead.
 func (l *Lobby) ptRoomList(r *room, viewer *client) dl.Value {
-	master := l.master(r)
+	master := l.hostOf(r)
 	if l.Relay == nil || r.ptInfo == nil || master == nil || master == viewer {
 		return r.list(r.groupInfo, r.ip)
 	}
 	ip := Placeholder
 	if viewer != nil {
-		if a, ok := l.Relay.PeerAddr(master.IP, r.ptInfo.Addr(), viewer.IP); ok {
+		if a, ok := l.Relay.PeerAddr(master.IP, l.ptHostHint(master, r.ptInfo), viewer.IP); ok {
 			ip = a.Addr().String()
 		}
 	}
@@ -588,8 +656,8 @@ func (l *Lobby) ptRoomList(r *room, viewer *client) dl.Value {
 func (l *Lobby) ptRelayBlob(r *room, src *pt.RoomInfo, viewer *client) []byte {
 	out := *src
 	out.ClearAddr()
-	if master := l.master(r); master != nil && viewer != nil {
-		if a, ok := l.Relay.PeerAddr(master.IP, src.Addr(), viewer.IP); ok {
+	if master := l.hostOf(r); master != nil && viewer != nil {
+		if a, ok := l.Relay.PeerAddr(master.IP, l.ptHostHint(master, src), viewer.IP); ok {
 			out.SetAddr(a)
 		}
 	}
@@ -728,6 +796,10 @@ func (l *Lobby) leaveRoom(c *client) {
 		r.nbPlayers = max(0, r.nbPlayers-1)
 	}
 	c.visitor = false
+	if since := time.Since(r.started); !r.started.IsZero() && since < LeaveAfterStart && r.master != c.username {
+		l.Log.Warnf("%s left room %d %v after its match started: the host dropped it or it backed out "+
+			"(its relay connections: %s)", c.username, r.id, since.Round(100*time.Millisecond), l.connections(c))
+	}
 	remaining := l.roomMembers(r.id)
 	if r.master == c.username || len(remaining) == 0 {
 		l.closeRoom(r, remaining)
