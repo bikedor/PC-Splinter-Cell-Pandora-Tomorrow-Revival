@@ -56,6 +56,7 @@ type Config struct {
 	RelayMax         int
 	RelayIdle        time.Duration
 	RelayPacketsPerS float64
+	RelaySparePool   int
 	RelayBytesPerS   float64
 
 	// ServerID overrides the identity kept in the database (UBIGS_SERVER_ID).
@@ -217,7 +218,7 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 
 	if cfg.Relay {
 		r, rerr := relay.New(relay.Config{Bind: cfg.Bind, Host: cfg.Host, PortMin: cfg.RelayMin, PortMax: cfg.RelayMax,
-			MaxPerIP: cfg.MaxPerIP, Idle: cfg.RelayIdle, PacketsPerSecond: cfg.RelayPacketsPerS,
+			MaxPerIP: cfg.MaxPerIP, Idle: cfg.RelayIdle, PacketsPerSecond: cfg.RelayPacketsPerS, SparePool: cfg.RelaySparePool,
 			BytesPerSecond: cfg.RelayBytesPerS}, log.With("relay"))
 		if rerr != nil {
 			return nil, rerr

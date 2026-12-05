@@ -590,3 +590,172 @@ func TestFirstConnectionAfterPing(t *testing.T) {
 		t.Fatalf("first connection reached the host as %q from %v, want it from the NAT port %v", got, from, natAddr)
 	}
 }
+
+// A connection the host does not answer from a port it never pinged moves to another port and waits
+// there until the host pings it: a router that drops unasked datagrams can shut the first port for the
+// host's own pings while they keep coming (2026-12-05 05:19).
+func TestRescueColdConnection(t *testing.T) {
+	r := newRelay(t, Config{})
+	nc, natAddr := game(t)
+	r.SetNATConn(nc)
+	var steered atomic.Int32
+	r.Steer = func(host netip.AddrPort, port uint16) bool { steered.Store(int32(port)); return true }
+	r.Ping = func(b []byte, from netip.AddrPort, port uint16) bool { return string(b) == "PING" }
+	h, rh := game(t)
+	j1, rj1 := bind(t, "127.0.0.2")
+	H, _ := r.Observed(rh)
+	r.Observed(rh) // a host pings every 25 s
+	r.Observed(rj1)
+	j1.WriteToUDPAddrPort([]byte("lobby"), H)
+	if _, from, _ := recv(h, time.Second); from != natAddr {
+		t.Fatalf("first connection came from %v, want the NAT port %v", from, natAddr)
+	}
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	r.byReal[rj1].seen = time.Now().Add(-time.Minute)
+	r.mu.Unlock()
+	j1.WriteToUDPAddrPort([]byte("again"), H)
+	_, cold, ok := recv(h, time.Second)
+	if !ok || cold == natAddr {
+		t.Fatalf("the returning connection reached the host from %v, want a spare port", cold)
+	}
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	r.byReal[rj1].began = time.Now().Add(-ColdWait - time.Second) // unanswered all along
+	r.byReal[rh].pinged = time.Now().Add(-22 * time.Second)       // its next ping is about to land
+	r.mu.Unlock()
+	j1.WriteToUDPAddrPort([]byte("held"), H)
+	if got, from, ok := recv(h, 300*time.Millisecond); ok {
+		t.Fatalf("host got %q from %v while the connection waits for its ping", got, from)
+	}
+	r.mu.Lock()
+	e := r.byReal[rj1]
+	moved, held := e.port, e.held
+	r.mu.Unlock()
+	if moved == cold.Port() || !held {
+		t.Fatalf("connection on port %d (held %v), want it moved off %d and held", moved, held, cold.Port())
+	}
+	if p := steered.Load(); p != int32(moved) {
+		t.Fatalf("host steered to %d, want the new port %d", p, moved)
+	}
+	if p := r.NextPing(rh, 0); p != moved {
+		t.Fatalf("next ping goes to %d, want the waiting port %d", p, moved)
+	}
+	h.WriteToUDPAddrPort([]byte("PING"), netip.AddrPortFrom(H.Addr(), moved))
+	time.Sleep(50 * time.Millisecond)
+	j1.WriteToUDPAddrPort([]byte("go"), H)
+	got, from, ok := recv(h, time.Second)
+	if !ok || got != "go" || from.Port() != moved {
+		t.Fatalf("after the ping the host got %q from %v, want \"go\" from port %d", got, from, moved)
+	}
+	j1.WriteToUDPAddrPort([]byte("go2"), H)
+	if got, _, ok := recv(h, time.Second); !ok || got != "go2" {
+		t.Fatalf("connection did not keep going: %q", got)
+	}
+}
+
+// When the host's next ping is not about to land, an unanswered cold connection tries again unasked
+// from a fresh port, and the host's ping is not steered there.
+func TestRescueColdRetry(t *testing.T) {
+	r := newRelay(t, Config{})
+	nc, natAddr := game(t)
+	r.SetNATConn(nc)
+	var steered atomic.Int32
+	r.Steer = func(host netip.AddrPort, port uint16) bool { steered.Store(int32(port)); return true }
+	h, rh := game(t)
+	j1, rj1 := bind(t, "127.0.0.2")
+	H, _ := r.Observed(rh)
+	r.Observed(rh) // a host pings every 25 s; it just did
+	r.Observed(rj1)
+	j1.WriteToUDPAddrPort([]byte("lobby"), H)
+	if _, from, _ := recv(h, time.Second); from != natAddr {
+		t.Fatalf("first connection came from %v, want the NAT port %v", from, natAddr)
+	}
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	r.byReal[rj1].seen = time.Now().Add(-time.Minute)
+	r.mu.Unlock()
+	j1.WriteToUDPAddrPort([]byte("again"), H)
+	_, cold, ok := recv(h, time.Second)
+	if !ok || cold == natAddr {
+		t.Fatalf("the returning connection reached the host from %v, want a spare port", cold)
+	}
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	r.byReal[rj1].began = time.Now().Add(-ColdWait - time.Second)
+	r.mu.Unlock()
+	steered.Store(0)
+	j1.WriteToUDPAddrPort([]byte("retry"), H)
+	got, from, ok := recv(h, time.Second)
+	if !ok || got != "retry" || from.Port() == cold.Port() || from == natAddr {
+		t.Fatalf("host got %q from %v, want the retry from a fresh port (not %d)", got, from, cold.Port())
+	}
+	time.Sleep(50 * time.Millisecond)
+	if p := steered.Load(); p == int32(from.Port()) {
+		t.Fatalf("host steered to the cold retry port %d", p)
+	}
+	j1.WriteToUDPAddrPort([]byte("more"), H)
+	if got, from2, ok := recv(h, time.Second); !ok || got != "more" || from2 != from {
+		t.Fatalf("next datagram %q came from %v, want it from the retry port %v (no new move before ColdWait)", got, from2, from)
+	}
+}
+
+// With a spare pool, a spare the host pinged is kept open (two packets back, then keepalives) and the
+// host's next ping opens another: two connections at once both get a pinged port.
+func TestSparePool(t *testing.T) {
+	r := newRelay(t, Config{SparePool: 2})
+	nc, _ := game(t)
+	r.SetNATConn(nc)
+	r.Steer = func(host netip.AddrPort, port uint16) bool { return true }
+	r.Ping = func(b []byte, from netip.AddrPort, port uint16) bool { return string(b) == "PING" }
+	h, rh := game(t)
+	j1, rj1 := bind(t, "127.0.0.2")
+	H, _ := r.Observed(rh)
+	r.Observed(rh)
+	r.Observed(rj1)
+	r.mu.Lock()
+	r.served[rh] = time.Now() // a joiner reached the host: pings keep spares open
+	r.mu.Unlock()
+	var kept []uint16
+	for i := 0; i < 2; i++ {
+		p := r.NextPing(rh, 0)
+		if p == 0 {
+			t.Fatalf("ping %d: no spare to ping", i)
+		}
+		h.WriteToUDPAddrPort([]byte("PING"), netip.AddrPortFrom(H.Addr(), p))
+		if got, from, ok := recv(h, time.Second); !ok || got != "\x00\x00" || from.Port() != p {
+			t.Fatalf("ping %d: host got %q from %v, want the first keepalive from %d", i, got, from, p)
+		}
+		kept = append(kept, p)
+	}
+	if kept[0] == kept[1] {
+		t.Fatalf("both pings went to port %d", kept[0])
+	}
+	time.Sleep(PoolAssureGap + time.Second) // the second packet makes them two-way
+	for range kept {
+		recv(h, 100*time.Millisecond)
+	}
+	r.mu.Lock()
+	n := len(r.pool[rh])
+	r.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("pool holds %d spares, want 2", n)
+	}
+	j1.WriteToUDPAddrPort([]byte("lobby"), H) // the room connection takes the NAT-port link
+	recv(h, time.Second)
+	j2, _ := bind(t, "127.0.0.2")
+	j3, _ := bind(t, "127.0.0.2")
+	j2.WriteToUDPAddrPort([]byte("a"), H)
+	j3.WriteToUDPAddrPort([]byte("b"), H)
+	ports := map[string]uint16{}
+	for i := 0; i < 2; i++ {
+		got, from, ok := recv(h, time.Second)
+		if !ok {
+			t.Fatalf("host got only %d of the two connections", i)
+		}
+		ports[got] = from.Port()
+	}
+	if ports["a"] == ports["b"] || (ports["a"] != kept[0] && ports["a"] != kept[1]) || (ports["b"] != kept[0] && ports["b"] != kept[1]) {
+		t.Fatalf("connections came from %v, want the two kept spares %v", ports, kept)
+	}
+}

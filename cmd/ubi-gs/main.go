@@ -156,6 +156,7 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.BoolVar(&c.Relay, "relay", eb("UBIGS_RELAY", true), "relay the players' game traffic so they never see each other's address [UBIGS_RELAY]")
 	relayPorts := fs.String("relay-ports", env("UBIGS_RELAY_PORTS", fmt.Sprintf("%d-%d", relay.DefaultPortMin, relay.DefaultPortMax)), "UDP ports for relayed players [UBIGS_RELAY_PORTS]")
 	fs.Float64Var(&c.RelayPacketsPerS, "relay-max-packets", ef("UBIGS_RELAY_MAX_PACKETS", relay.DefaultPacketsPerSecond), "datagrams per second the relay forwards to one player [UBIGS_RELAY_MAX_PACKETS]")
+	fs.IntVar(&c.RelaySparePool, "relay-spare-pool", ei("UBIGS_RELAY_SPARE_POOL", 0), "spare relay ports per host kept open between its pings, so players reconnecting together each find one (experimental); 0: off [UBIGS_RELAY_SPARE_POOL]")
 	relayKBps := fs.Float64("relay-max-kbps", ef("UBIGS_RELAY_MAX_KBPS", relay.DefaultBytesPerSecond/1024), "KiB per second the relay forwards to one player [UBIGS_RELAY_MAX_KBPS]")
 	fs.IntVar(&c.Guard.NewAccountsPerIPHour, "max-new-accounts-per-ip-hour", ei("UBIGS_MAX_NEW_ACCOUNTS_PER_IP_HOUR", gd.NewAccountsPerIPHour), "accounts one address may create per hour; 0: no limit [UBIGS_MAX_NEW_ACCOUNTS_PER_IP_HOUR]")
 	maxAccounts := fs.Int("max-accounts", ei("UBIGS_MAX_ACCOUNTS", int(gd.MaxAccounts)), "accounts stored in total; 0: no limit [UBIGS_MAX_ACCOUNTS]")
