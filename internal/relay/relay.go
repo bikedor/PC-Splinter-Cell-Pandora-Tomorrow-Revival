@@ -52,6 +52,8 @@ type Config struct {
 	BytesPerSecond   float64
 	// SparePool is how many spare ports per host are kept open between pings (see keepPool); 0: off
 	SparePool int
+	// Diag switches the log-only diagnostics on (see diag.go)
+	Diag Diag
 }
 
 // Relay is the running relay.
@@ -91,6 +93,7 @@ type Relay struct {
 	served  map[netip.AddrPort]time.Time   // by host socket: last datagram a joiner sent it
 	wg      sync.WaitGroup
 	totals  Stats
+	d       diagState
 }
 
 type endpoint struct {
@@ -128,6 +131,12 @@ type endpoint struct {
 	// router entry two-way went out
 	kept    time.Time
 	assured bool
+	// att is the socket's current connection, for the CONN line; answeredAt and answerWait are when its
+	// last connection was answered and after how long; noAnswer is set once its no-answer warning is out
+	att        *attempt
+	answeredAt time.Time
+	answerWait time.Duration
+	noAnswer   bool
 }
 
 // hosting reports whether the socket keeps pinging the NAT service, as a host's do every 25 s.
@@ -192,7 +201,12 @@ func New(cfg Config, log *logx.Logger) (*Relay, error) {
 		next: cfg.PortMin, routes: map[netip.Addr]netip.Addr{}, allowed: map[[2]netip.Addr]time.Time{}, warned: map[string]time.Time{},
 		links: map[netip.AddrPort]*link{}, last: map[netip.AddrPort]uint16{}, former: map[uint16]netip.AddrPort{},
 		pairs: map[[2]netip.AddrPort]string{}, opened: map[opening]time.Time{}, steered: map[opening]time.Time{}, holes: map[opening]time.Time{},
-		spares: map[netip.AddrPort]*endpoint{}, served: map[netip.AddrPort]time.Time{}, pool: map[netip.AddrPort][]*endpoint{}}
+		spares: map[netip.AddrPort]*endpoint{}, served: map[netip.AddrPort]time.Time{}, pool: map[netip.AddrPort][]*endpoint{},
+		d: newDiag()}
+	if cfg.Diag.Steer || cfg.Diag.Silence {
+		r.wg.Add(1)
+		go r.diagLoop()
+	}
 	if cfg.SparePool > 0 {
 		r.wg.Add(1)
 		go r.keepPool()
@@ -274,6 +288,7 @@ func (r *Relay) Observed(real netip.AddrPort) (netip.AddrPort, bool) {
 	}
 	e.seen = time.Now()
 	e.noteping(e.seen)
+	r.notePing(real, 0, e.seen)
 	return netip.AddrPortFrom(r.hostFor(real.Addr()), e.port), true
 }
 
@@ -395,6 +410,8 @@ func (r *Relay) rehome(src, sp *endpoint, host netip.AddrPort, now time.Time) {
 	}
 	sp.spareFor = netip.AddrPort{}
 	sp.real, sp.seen, sp.spare = real, now, true
+	sp.att, src.att = src.att, nil
+	sp.noAnswer = src.noAnswer
 	r.byReal[real] = sp
 	delete(r.byPort, src.port)
 	src.conn.Close()
@@ -443,6 +460,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 			src.held = false
 			r.Log.Infof("relay port %d: %s pinged it %v ago, so the waiting connection %s -> %s goes ahead",
 				src.port, host, now.Sub(t).Round(time.Second), src.real, host)
+			r.step(src, now, "the host pinged %d, goes ahead", src.port)
 			return src, false
 		}
 		src.seen = now // still the same connection, not one coming back after a quiet spell
@@ -470,6 +488,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 		pe.began, pe.toward, pe.way, pe.sent = src.began, src.toward, src.way, src.sent
 		r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged, "+
 			"so it moves to a spare the host pinged and the relay kept open", pe.port, pe.real, old, host, waited)
+		r.step(pe, now, "no answer on %d, moves to kept-open spare %d", old, pe.port)
 		return pe, false
 	}
 	sp, hold := r.spares[host], true
@@ -503,6 +522,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 			r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged, "+
 				"and its next ping is due in %v, so it tries again from a fresh port",
 				e.port, src.real, old, host, waited, next.Sub(now).Round(time.Second))
+			r.step(e, now, "no answer on %d, tries fresh port %d (ping due in %v)", old, e.port, next.Sub(now).Round(time.Second))
 			return e, false
 		}
 		if sp == nil {
@@ -516,6 +536,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 	if !hold {
 		r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged, "+
 			"so it moves to the host's spare, pinged lately", sp.port, src.real, old, host, waited)
+		r.step(sp, now, "no answer on %d, moves to warm spare %d", old, sp.port)
 		r.nextSpare(host, now)
 		return sp, false
 	}
@@ -523,6 +544,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 	r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged (its "+
 		"router may now shut that port), so it moves here and waits for the host's ping", sp.port, src.real, old,
 		host, waited)
+	r.step(sp, now, "no answer on %d, waits on %d for the host's ping", old, sp.port)
 	if r.waiting(host) == sp {
 		r.steer(host, sp.port, now)
 	}
@@ -813,6 +835,8 @@ func (r *Relay) forward(dst *endpoint) {
 			if e := r.byReal[from]; e != nil {
 				e.noteping(start)
 			}
+			r.notePing(from, dst.port, start)
+			r.noteNATMap(from, dst.port)
 			r.pooled(dst, from, start)
 			r.mu.Unlock()
 			r.first(from, netip.AddrPortFrom(netip.IPv4Unspecified(), dst.port), "ping: its router lets this relay port in")
@@ -904,6 +928,7 @@ func (r *Relay) forward(dst *endpoint) {
 		}
 		dst.seen = start
 		src.seen = start
+		r.noteFlow(from, real, start)
 		r.mu.Unlock()
 	}
 }
@@ -1046,6 +1071,7 @@ func (r *Relay) HostData(data []byte, from netip.AddrPort) bool {
 		s.Bytes += uint64(len(data))
 	}
 	via.seen = now
+	r.noteFlow(from, to, now)
 	r.mu.Unlock()
 	r.first(from, to, "back from the NAT port")
 	r.mu.Lock()
@@ -1076,6 +1102,8 @@ func (r *Relay) connection(src, dst *endpoint, from, to netip.AddrPort, way stri
 		what = fmt.Sprintf("after %v quiet", quiet.Round(time.Second))
 	}
 	r.Log.Infof("connection %s -> %s starts (%s): relay port %d, %s", from, to, what, src.port, way)
+	src.noAnswer = false
+	r.startAttempt(src, from, to, what, way, now)
 }
 
 // answered notes that from sent to e's socket: e's connection toward from is answered. r.mu is held.
@@ -1084,6 +1112,8 @@ func (r *Relay) answered(e *endpoint, from netip.AddrPort, now time.Time) {
 		return
 	}
 	r.Log.Infof("connection %s -> %s answered after %v", e.real, from, now.Sub(e.began).Round(time.Millisecond))
+	e.answeredAt, e.answerWait = now, now.Sub(e.began)
+	r.answeredAttempt(e, now)
 	e.began = time.Time{}
 }
 
@@ -1213,6 +1243,8 @@ func (r *Relay) free(e *endpoint, why string) {
 		r.Log.Infof("spare relay port %d of %s closed (%s)", e.port, e.spareFor, why)
 		return
 	}
+	r.finishOn(e, time.Now(), "ended: relay port closed ("+why+")")
+	r.forgetDiag(e.real)
 	for _, pe := range append([]*endpoint(nil), r.pool[e.real]...) {
 		r.free(pe, why)
 	}
@@ -1299,13 +1331,6 @@ func (r *Relay) Expire(now time.Time) {
 	if len(r.last) > 4096 {
 		r.last = map[netip.AddrPort]uint16{}
 	}
-	for _, e := range r.byReal {
-		if !e.began.IsZero() && now.Sub(e.began) >= NoAnswer {
-			r.Log.Warnf("connection %s -> %s has had no answer for %v (sent %s, relay port %d): the host may not "+
-				"be getting it", e.real, e.toward, now.Sub(e.began).Round(time.Second), e.way, e.port)
-			e.began = time.Time{}
-		}
-	}
 	for k, t := range r.warned {
 		if now.Sub(t) > time.Minute {
 			delete(r.warned, k)
@@ -1313,14 +1338,39 @@ func (r *Relay) Expire(now time.Time) {
 	}
 }
 
+// giveUp warns about connections still unanswered after NoAnswer, and ends those the player gave up
+// on. Their start is kept until then, so rescue can still move them: clearing it at the warning stopped
+// a third try (2026-12-05 07:19:21, linebacker on port 9017, the host's ping due 17 s later).
+func (r *Relay) giveUp(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.byReal {
+		if e.began.IsZero() {
+			continue
+		}
+		if !e.noAnswer && now.Sub(e.began) >= NoAnswer {
+			e.noAnswer = true
+			r.Log.Warnf("connection %s -> %s has had no answer for %v (sent %s, relay port %d): the host may not "+
+				"be getting it", e.real, e.toward, now.Sub(e.began).Round(time.Second), e.way, e.port)
+		}
+		if now.Sub(e.began) >= JoinGiveUp {
+			r.finishOn(e, now, fmt.Sprintf("never answered (the player gives up after %v)", JoinGiveUp))
+			e.began = time.Time{}
+		}
+	}
+}
+
 // Run expires idle ports until stop is closed, then closes every port.
 func (r *Relay) Run(stop <-chan struct{}) {
-	t := time.NewTicker(10 * time.Second)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	for {
+	for n := 1; ; n++ {
 		select {
 		case now := <-t.C:
-			r.Expire(now)
+			r.giveUp(now)
+			if n%10 == 0 {
+				r.Expire(now)
+			}
 		case <-stop:
 			r.Close()
 			return

@@ -117,6 +117,9 @@ type Server struct {
 	// NextPing gives the relay port a host socket should ping next to keep it open, 0 for this port
 	// (see the relay package); nil: pings stay here.
 	NextPing func(host netip.AddrPort, natAge time.Duration) uint16
+	// Steered is told every PORT_ID sent to a host's game socket, and the port it names (0: this
+	// port), for the relay's log of whether the host follows them; nil: not told
+	Steered func(host netip.AddrPort, port uint16)
 
 	mu      sync.Mutex
 	conn    *net.UDPConn // the service's socket, once serving
@@ -305,6 +308,7 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 				if msg, err := natReply(c.natReq, msgPortID, c.pingID, int(port)); err == nil {
 					c.steered = true
 					s.steer(c)
+					s.steeredHook(from, port)
 					s.Log.Debugf("-> %s PORT_ID: ping relay port %d next (keeps it open)", c.Addr, port)
 					return []Packet{{c.srp.Respond(nil, msg), c.Addr}}, nil
 				}
@@ -404,6 +408,7 @@ func (s *Server) Steer(host netip.AddrPort, port uint16) bool {
 		return false
 	}
 	s.steer(c)
+	s.steeredHook(host, port)
 	s.Log.Debugf("-> %s PORT_ID: ping port %d", c.Addr, port)
 	s.conn.WriteToUDPAddrPort(c.srp.Respond(nil, msg), c.Addr)
 	c.steered = true
@@ -470,6 +475,7 @@ func (s *Server) Ping(data []byte, from netip.AddrPort, port uint16) bool {
 	if next != 0 {
 		s.steer(c)
 	}
+	s.steeredHook(from, next)
 	s.Log.Debugf("-> %s PORT_ID: ping port %d next", c.Addr, target)
 	s.conn.WriteToUDPAddrPort(c.srp.Respond(nil, msg), c.Addr)
 	return true
@@ -575,5 +581,12 @@ func (s *Server) Serve(conn *net.UDPConn) {
 				conn.WriteToUDPAddrPort(p.Data, p.To)
 			}
 		}()
+	}
+}
+
+// steeredHook tells Steered about a PORT_ID.
+func (s *Server) steeredHook(host netip.AddrPort, port uint16) {
+	if s.Steered != nil {
+		s.Steered(host, port)
 	}
 }

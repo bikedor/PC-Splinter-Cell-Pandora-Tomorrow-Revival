@@ -56,6 +56,16 @@ type relayReport interface {
 	Describe(ip string) string
 }
 
+// relayNames is a Relay that names players in its log.
+type relayNames interface {
+	SetName(ip, name string)
+}
+
+// relayReady is a Relay that can say whether a player's connections were through at a match start.
+type relayReady interface {
+	Readiness(ip string) (verdict, why string)
+}
+
 // LeaveAfterStart: a player who leaves a room this soon after its match started most likely failed to
 // connect to the host for the new map, which the log says.
 const LeaveAfterStart = 60 * time.Second
@@ -74,9 +84,49 @@ func (l *Lobby) logConnections(r *room, members []*client) {
 	if _, ok := l.Relay.(relayReport); !ok {
 		return
 	}
+	rr, ready := l.Relay.(relayReady)
+	r.ready = map[string]string{}
+	var verdicts []string
 	for _, m := range members {
-		l.Log.Infof("match start in room %d: %s's relay connections: %s", r.id, m.username, l.connections(m))
+		state := ""
+		if ready && m.username != r.master {
+			v, why := rr.Readiness(m.IP)
+			r.ready[m.username] = v
+			if why != "" {
+				v += " (" + why + ")"
+			}
+			state = v + "; "
+			verdicts = append(verdicts, m.username+" "+v)
+		}
+		l.Log.Infof("match start in room %d: %s's relay connections: %s%s", r.id, m.username, state, l.connections(m))
 	}
+	if len(verdicts) > 0 {
+		l.Log.Infof("START: room %d host %s: %s", r.id, r.master, strings.Join(verdicts, ", "))
+	}
+}
+
+// leaveCause is the likely cause of a leave soon after a match start, from the player's state at the
+// start and now.
+func (l *Lobby) leaveCause(r *room, c *client) string {
+	rr, ok := l.Relay.(relayReady)
+	if !ok {
+		return ""
+	}
+	now, why := rr.Readiness(c.IP)
+	at := r.ready[c.username]
+	switch {
+	case at == "NOT READY" || now == "NOT READY":
+		s := "likely lost connection: at the start " + at
+		if now == "NOT READY" {
+			s += ", now " + why
+		}
+		return s
+	case at == "LATE":
+		return "at the start LATE (answered just before it): likely lost connection, or a spectator slot"
+	case at != "":
+		return "at the start READY: likely backed out, kicked, or the game dropped it mid-load"
+	}
+	return ""
 }
 
 // relaySockets is a Relay that can tell whether a real socket has a relay port.
@@ -797,8 +847,12 @@ func (l *Lobby) leaveRoom(c *client) {
 	}
 	c.visitor = false
 	if since := time.Since(r.started); !r.started.IsZero() && since < LeaveAfterStart && r.master != c.username {
+		cause := l.leaveCause(r, c)
+		if cause != "" {
+			cause = "; " + cause
+		}
 		l.Log.Warnf("%s left room %d %v after its match started: the host dropped it or it backed out "+
-			"(its relay connections: %s)", c.username, r.id, since.Round(100*time.Millisecond), l.connections(c))
+			"(its relay connections: %s)%s", c.username, r.id, since.Round(100*time.Millisecond), l.connections(c), cause)
 	}
 	remaining := l.roomMembers(r.id)
 	if r.master == c.username || len(remaining) == 0 {

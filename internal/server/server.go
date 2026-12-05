@@ -57,6 +57,7 @@ type Config struct {
 	RelayIdle        time.Duration
 	RelayPacketsPerS float64
 	RelaySparePool   int
+	RelayDiag        relay.Diag
 	RelayBytesPerS   float64
 
 	// ServerID overrides the identity kept in the database (UBIGS_SERVER_ID).
@@ -219,7 +220,7 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 	if cfg.Relay {
 		r, rerr := relay.New(relay.Config{Bind: cfg.Bind, Host: cfg.Host, PortMin: cfg.RelayMin, PortMax: cfg.RelayMax,
 			MaxPerIP: cfg.MaxPerIP, Idle: cfg.RelayIdle, PacketsPerSecond: cfg.RelayPacketsPerS, SparePool: cfg.RelaySparePool,
-			BytesPerSecond: cfg.RelayBytesPerS}, log.With("relay"))
+			BytesPerSecond: cfg.RelayBytesPerS, Diag: cfg.RelayDiag}, log.With("relay"))
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -230,6 +231,7 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 		s.nat.Relay = r
 		r.Steer, r.Ping = s.nat.Steer, s.nat.Ping
 		s.nat.NextPing = r.NextPing
+		s.nat.Steered = r.Steered
 		log.Infof("relay on: game traffic goes through UDP ports %d-%d", cfg.RelayMin, cfg.RelayMax)
 	}
 

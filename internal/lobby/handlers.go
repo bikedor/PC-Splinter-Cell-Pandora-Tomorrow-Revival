@@ -128,6 +128,9 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 		c.lobbyID = id
 		l.sendMemberJoin(c, id, l.lobbyMembers(id))
 		l.Log.Infof("%s joined lobby %d", c.name(), id)
+		if rn, ok := l.Relay.(relayNames); ok && c.username != "" {
+			rn.SetName(c.IP, c.username)
+		}
 		// Pandora Tomorrow never asks for the rooms: it only learns of a room from NEW_GROUP, so a player
 		// who enters a lobby gets one for every room already open in it (like a creation they saw live).
 		return res, func() {

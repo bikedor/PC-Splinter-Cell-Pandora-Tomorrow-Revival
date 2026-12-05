@@ -66,6 +66,8 @@ type room struct {
 	matchID int
 	// started is when the match being played started, zero once it finished (for the leave-after-start log)
 	started time.Time
+	// ready is each member's state at the match start (READY, LATE, NOT READY: see Relay.Readiness)
+	ready map[string]string
 	// left are the names of the players who left the room lately (the host announces them), and when
 	left map[string]time.Time
 }

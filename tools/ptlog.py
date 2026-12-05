@@ -29,6 +29,8 @@ R_NOANS = re.compile(r"relay: connection " + ADDR + " -> " + ADDR + r" has had n
 R_PORT = re.compile(r"relay: relay port (\d+) for " + ADDR + r"(?: \(was (\d+)\))?(.*)$")
 R_GOAHEAD = re.compile(r"relay: relay port (\d+): " + ADDR + r" pinged it (\S+) ago, so the waiting connection "
                        + ADDR)
+R_CONN = re.compile(r"relay: CONN: \S+ " + ADDR + r" -> \S+ " + ADDR + r" \(([^)]*)\): port (\d+) (.*?) => (.*)$")
+R_DIAG = re.compile(r"(?:relay|lobby): ((?:JOIN COLLISION|STEER|SILENCE|NATMAP|START)[: ].*)$")
 R_LEFT = re.compile(r"lobby: (\S+) left room (\d+) ([\d.]+)s after its match started")
 R_LOBBY = re.compile(r"lobby: (.* (?:created|joined|started the game of) room \d+|room \d+ closed|"
                      r"rated match \d+ (?:started|finished)[^:]*)")
@@ -44,6 +46,7 @@ def secs(v, unit):
 
 
 def how_from(rest):
+    # used only for logs from before the server wrote CONN lines
     """Classify how a 'relay port N for J' line chose the port."""
     if "relay kept open" in rest:
         return "pool spare"
@@ -66,8 +69,11 @@ class Conn:
         self.answered = None  # seconds
         self.warned = False
         self.end = None
+        self.outcome = None  # the server's own CONN verdict, when the log has one
 
     def result(self):
+        if self.outcome and not self.outcome.startswith("answered"):
+            return self.outcome
         if self.answered is not None:
             if self.answered > JOIN_GIVE_UP:
                 return "answered too late (%.1fs)" % self.answered
@@ -90,6 +96,7 @@ def main(argv):
     steers = {}          # host ip -> [(time, port)]
     pinged_ports = {}    # host ip -> [(time, port)] for pings at relay ports
     left = []
+    diag_counts = {}
 
     lines = []
     for f in files:
@@ -173,6 +180,24 @@ def main(argv):
             if c:
                 c.warned = True
             continue
+        m = R_CONN.search(msg)
+        if m:
+            joiner, host, kind, port, middle, outcome = m.groups()
+            c = open_conns.get((joiner, host))
+            if c:
+                parts = middle.split("; ")
+                c.how, c.outcome = parts[0], outcome
+                c.steps = ["+" + p for p in parts[1:]]
+                a = re.match(r"answered after ([\d.]+)(ms|s|µs)", outcome)
+                c.answered = secs(*a.groups()) if a else None
+            continue
+        m = R_DIAG.search(msg)
+        if m:
+            text = m.group(1)
+            kind = text.split(":")[0].split(" summary")[0]
+            diag_counts[kind] = diag_counts.get(kind, 0) + 1
+            events.append((t, "evt", ("!! " if kind in ("JOIN COLLISION", "STEER") and "summary" not in text else "") + text))
+            continue
         m = R_LEFT.search(msg)
         if m:
             left.append((t, m.group(1), m.group(3)))
@@ -222,7 +247,8 @@ def main(argv):
     for c in lost:
         print("  lost: %s %s -> %s port %d [%s]%s" % (c.t.strftime("%H:%M:%S"), name(c.joiner), name(c.host),
                                                      c.ports[0], c.how,
-                                                     ("; " + "; ".join(s.split(" ", 2)[2] for s in c.steps))
+                                                     ("; " + "; ".join(s if s.startswith("+") else s.split(" ", 2)[2]
+                                                                       for s in c.steps))
                                                      if c.steps else ""))
     # two joiners starting toward the same host within 2 s: the case one warm port cannot cover
     close = 0
@@ -233,6 +259,8 @@ def main(argv):
         for a, b in zip(hs, hs[1:]):
             if a.joiner != b.joiner and (b.t - a.t).total_seconds() <= 2:
                 close += 1
+    if diag_counts:
+        print("server diagnostics lines: " + ", ".join("%s %d" % kv for kv in sorted(diag_counts.items())))
     print("simultaneous starts (two joiners within 2s toward one host): %d" % close)
     for t, who, after in left:
         print("dropped after match start: %s %s (%ss in)" % (t.strftime("%H:%M:%S"), who, after))
