@@ -19,7 +19,7 @@ One executable replaces every Ubisoft online service the game needs:
 | GS login / lobby | TCP | Login, CD key check, lobby list, create/join rooms, matchmaking, ranking screens. |
 | CD key / NAT ping | UDP | Answered by the same process. |
 
-Players only need to add one line to their hosts file. The game discovers every other address (router, CD key, NAT, proxy) from the `servers.ini` this server returns.
+Players don't need to edit their hosts file. The game finds the online service by looking up `gsconnect.ubisoft.com`; copying two files (`dinput8.dll` and `server.ini`, from [`game-patches/server-redirect`](game-patches/server-redirect)) into the game's `System` folder points that lookup at this server. The game then gets every other address (router, CD key, NAT, proxy) from the `servers.ini` this server returns. A hosts file entry still works if you prefer it. See [Connect players to the server](#connect-players-to-the-server).
 
 **There is no exe hash, version check, or integrity validation.** The handshake is:
 1. HTTP `GET /gsinit.php?dp=PANDORAPC2` — the `dp` game id is all the server checks.
@@ -102,15 +102,29 @@ set SERVER_IP=192.168.1.100
 ubi-gs-pt.exe --host %SERVER_IP% --verbose --no-firewall-check
 ```
 
-**On every player PC**, add one line to `C:\Windows\System32\drivers\etc\hosts`:
+### Connect players to the server
+
+Each player does one of these, on top of the game patch above.
+
+**Option 1 — server redirect DLL (recommended, no hosts file, no admin rights).** Copy these two files from [`game-patches/server-redirect`](game-patches/server-redirect) into the game's `System` folder, next to `shadowstrike_static_retail.exe`:
+
+- `dinput8.dll`
+- `server.ini`, with the server's IP or domain:
+
+```ini
+[Server]
+Host=192.168.1.100
+```
+
+The DLL answers the game's lookup of `gsconnect.ubisoft.com` with `Host` and leaves every other lookup alone; keyboard and mouse input is passed through to Windows' own `dinput8.dll`. Each start writes `ptredirect.log` in the same folder, which helps when someone can't connect. To undo it, delete the two files. Players who used the hosts file before can remove that entry. Details in [`game-patches/server-redirect/README.md`](game-patches/server-redirect/README.md).
+
+**Option 2 — hosts file (needs admin rights).** Add one line to `C:\Windows\System32\drivers\etc\hosts`:
 
 ```
 192.168.1.100  gsconnect.ubisoft.com
 ```
 
-Replace `192.168.1.100` with your server's IP. That is the only change players need. The game fetches every other service address from the `servers.ini` this server returns.
-
-**No hosts file (recommended for public servers):** instead of the hosts entry, players copy `dinput8.dll` and `server.ini` from `game-patches/server-redirect` into the game's `System` folder and put the server's IP or domain in `server.ini`. No admin rights needed. See `game-patches/server-redirect/README.md`.
+Either way, replace `192.168.1.100` with your server's IP or domain. The game fetches every other service address from the `servers.ini` this server returns.
 
 **For a server on the internet**, set `--host` to its public IP address instead of a LAN IP, and see [Internet play](#internet-play).
 
