@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DigitalCyberSoft/ubi-gs-go/internal/logx"
 )
@@ -105,5 +106,26 @@ func TestServersINICRLF(t *testing.T) {
 	serversINI = strings.ReplaceAll(serversINI, "\r\n", "\n")
 	if got := ServersINI("203.0.113.5", 100); got != strings.ReplaceAll(want, "\r\n", "\n") {
 		t.Fatalf("LF: %q", got)
+	}
+}
+
+// The server closes the connection after gsinit even when the request would keep it alive: PT reads
+// until the close (or for 15 s), so a kept-alive connection made every login wait 15 s.
+func TestGsinitClosesConnection(t *testing.T) {
+	srv := httptest.NewServer(&Handler{Log: logx.Discard()})
+	defer srv.Close()
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	io.WriteString(c, "GET /gsinit.php?dp=PANDORAPC2&user=D HTTP/1.1\r\nHost: gsconnect.ubisoft.com\r\n\r\n")
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	b, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("connection still open after the reply: %v (read %q)", err, b)
+	}
+	if !strings.Contains(string(b), "NATServerPort0") {
+		t.Fatalf("%q", b)
 	}
 }

@@ -120,6 +120,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Malformed game id", http.StatusBadRequest)
 		return
 	}
+	// close the connection after the reply: PT's own HTTP code (shadowstrike_static_retail.exe
+	// 0x10a6c9d0) reads until the server closes it, or for 15 s, so a kept-alive connection made every
+	// login wait 15 s between gsinit and the router (2026-12-05)
+	w.Header().Set("Connection", "close")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename="+file)
 	w.Write([]byte(body))
