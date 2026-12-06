@@ -10,7 +10,8 @@ package relay
 //	  (fresh port, held for the host's ping), and the outcome.
 //	JOIN COLLISION: two players' connections to one host started within CollisionWindow of each other,
 //	  the case one warm spare cannot cover (2026-12-05 06:46:42, 07:19:11).
-//	STEER: a PORT_ID the host did not follow (it pinged another port, or nothing), and every 10 minutes
+//	STEER: a PORT_ID the host did not follow (it pinged another relay port, or not the asked one within
+//	  SteerLost; its NAT-port pings in between don't count), and every 10 minutes
 //	  how many it followed and how fast. The PC game has followed every one so far; this says if it stops.
 //	SILENCE: a player stops sending to a peer that still sends to it, or the other way round, for
 //	  SilenceAfter or more; and when it sends again. Tells "the joiner gave up" from "the host stopped".
@@ -238,51 +239,50 @@ func portName(p uint16) string {
 	return fmt.Sprintf("relay port %d", p)
 }
 
-// notePing settles the host's PORT_IDs by a ping it sent to port (0: the NAT port) at t. r.mu is held.
+// notePing settles the host's PORT_IDs by a ping it sent to port (0: the NAT port) at t. The PC game
+// keeps pinging the NAT port between the pings a PORT_ID redirects (2026-12-05 15:04-15:15: two NAT-port
+// pings around each redirected one, 24 of 24 followed), so a NAT-port ping says nothing about a PORT_ID
+// for a relay port; only a ping at another relay port, or none at the asked port, does. r.mu is held.
 func (r *Relay) notePing(host netip.AddrPort, port uint16, t time.Time) {
 	st := r.d.steers[host]
 	if st == nil || len(st.pend) == 0 {
 		return
 	}
-	// the newest PORT_ID asked before the ping is the one it answers; older ones were replaced by it
-	k := -1
-	for i, p := range st.pend {
-		if p.asked.Before(t) {
-			k = i
+	// a ping at any port still asked for follows that PORT_ID; older ones were replaced by it
+	for i := len(st.pend) - 1; i >= 0; i-- {
+		if p := st.pend[i]; p.port == port && p.asked.Before(t) {
+			st.followed++
+			st.waits = append(st.waits, t.Sub(p.asked))
+			st.pend = st.pend[i+1:]
+			return
 		}
 	}
-	if k < 0 {
+	n := len(st.pend) - 1
+	p := st.pend[n]
+	if port == 0 || p.port == 0 || !p.asked.Before(t) || t.Sub(p.asked) <= SteerGrace {
 		return
 	}
-	p := st.pend[k]
-	switch {
-	case p.port == port:
-		st.followed++
-		st.waits = append(st.waits, t.Sub(p.asked))
-	case t.Sub(p.asked) <= SteerGrace:
-		return // the ping may have left before the PORT_ID arrived
-	default:
-		st.missed++
-		r.Log.Warnf("STEER: %s %s pinged %s %v after it was asked to ping %s (asked %d times): it did not follow "+
-			"the PORT_ID", r.who(host), host, portName(port), t.Sub(p.asked).Round(time.Second), portName(p.port), p.asks)
-	}
-	st.pend = st.pend[k+1:]
+	st.missed++
+	r.Log.Warnf("STEER: %s %s pinged %s %v after it was asked to ping %s (asked %d times): it did not follow "+
+		"the PORT_ID", r.who(host), host, portName(port), t.Sub(p.asked).Round(time.Second), portName(p.port), p.asks)
+	st.pend = nil
 }
 
-// steerTick reports PORT_IDs no ping followed at all, and summarises each host's record. r.mu is held.
+// steerTick reports a PORT_ID whose port the host has not pinged in SteerLost (it follows one within a
+// ping cycle, 25 s), and summarises each host's record. Only the newest PORT_ID can be late: older ones
+// were replaced by it. r.mu is held.
 func (r *Relay) steerTick(now time.Time) {
 	for host, st := range r.d.steers {
-		kept := st.pend[:0]
-		for _, p := range st.pend {
+		if n := len(st.pend); n > 0 {
+			p := st.pend[n-1]
+			st.pend = st.pend[n-1:]
 			if now.Sub(p.asked) >= SteerLost {
 				st.lost++
-				r.Log.Warnf("STEER: %s %s has not pinged at all in the %v since it was asked to ping %s (asked %d "+
-					"times)", r.who(host), host, now.Sub(p.asked).Round(time.Second), portName(p.port), p.asks)
-				continue
+				r.Log.Warnf("STEER: %s %s has not pinged %s in the %v since it was asked to (asked %d times)",
+					r.who(host), host, portName(p.port), now.Sub(p.asked).Round(time.Second), p.asks)
+				st.pend = nil
 			}
-			kept = append(kept, p)
 		}
-		st.pend = kept
 		if now.Sub(st.since) >= SteerSummaryEvery {
 			r.steerSummary(host, st, now)
 		}
@@ -298,8 +298,9 @@ func (r *Relay) steerSummary(host netip.AddrPort, st *steerStats, now time.Time)
 			w = fmt.Sprintf(" (ping after median %v, slowest %v)", st.waits[len(st.waits)/2].Round(time.Second),
 				st.waits[len(st.waits)-1].Round(time.Second))
 		}
-		r.Log.Infof("STEER summary: %s %s in the last %v: followed %d PORT_IDs%s, pinged elsewhere %d, no ping %d",
-			r.who(host), host, now.Sub(st.since).Round(time.Minute), st.followed, w, st.missed, st.lost)
+		r.Log.Infof("STEER summary: %s %s in the last %v: followed %d PORT_IDs%s, pinged another relay port %d, "+
+			"not followed in %v %d",
+			r.who(host), host, now.Sub(st.since).Round(time.Minute), st.followed, w, st.missed, SteerLost, st.lost)
 	}
 	st.followed, st.missed, st.lost, st.waits, st.since = 0, 0, 0, nil, now
 }

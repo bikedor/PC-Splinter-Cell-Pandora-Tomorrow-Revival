@@ -3,6 +3,7 @@ package nat
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"net"
 	"net/netip"
 	"strconv"
@@ -372,5 +373,107 @@ func TestKeepAlive(t *testing.T) {
 	}
 	if p := s.KeepAlive(at.Add(KeepAliveEvery)); len(p) != 1 {
 		t.Fatal("no keepalive a period later")
+	}
+}
+
+// With EchoPings, a joining socket's address-request ping comes back to it (the game waits for it
+// before joining); the host port's does not, and later pings are not echoed.
+func TestEchoPings(t *testing.T) {
+	s := newServer()
+	s.EchoPings = true
+	id := connect(t, s, time.Unix(0, 0))
+	joining := netip.MustParseAddrPort("127.0.0.1:55914")
+	out, _ := s.HandlePacket(ping(id), joining, time.Unix(1, 0))
+	if len(out) != 2 || out[1].To != joining || !bytes.Equal(out[1].Data, ping(id)) {
+		t.Fatalf("handshake ping from a joining socket: %v", out)
+	}
+	if out, _ := s.HandlePacket(ping(id), joining, time.Unix(25, 0)); len(out) != 1 {
+		t.Fatalf("a later ping was echoed: %v", out)
+	}
+	s.HandlePacket(vec(t, "srp_msg"), game, time.Unix(60, 0))
+	if out, _ := s.HandlePacket(ping(id), gamePort, time.Unix(61, 0)); len(out) != 1 {
+		t.Fatalf("the host port's ping was echoed: %v", out)
+	}
+}
+
+// joinSegment is the segment a joining Pandora Tomorrow game sent (2026-12-05, capture 20): three
+// address requests, one per socket, in one segment.
+const joinSegment = "f45002007c0040300300020000002900dd82fa8bb6ddc8d3bbfed5d8ddf2d7e3d4cbe0d58fdde9f2a599c199d09686f6dcdae096aa00002900dd82fa8bb7ddc8d3bbfed5d8ddf2d7e3d4cbe0d58fdde9f2a599c199d09686f6dcdae096aa00002a00dd82fa8bbfd6d9dcbbfee2d7cce3d790dce8f3a6bfc69aef9787dcdddbe799abc7d0f3d49af1"
+
+// Every request of a segment gets a PORT_ID with a ping id of its own, and each socket's ping gets that
+// request's address: the game joins only once it has all three (or after 15 s without).
+func TestJoinRequestsAllAnswered(t *testing.T) {
+	s := newServer()
+	now := time.Unix(0, 0)
+	if _, err := s.HandlePacket(vec(t, "srp_syn"), game, now); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := hex.DecodeString(joinSegment)
+	in, err := srp.Parse(b)
+	if err != nil || len(in.Msgs) != 3 {
+		t.Fatalf("parsed %d messages: %v", len(in.Msgs), err)
+	}
+	out, err := s.HandlePacket(b, game, now)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("request: %v %v", out, err)
+	}
+	seg, err := srp.Parse(out[0].Data)
+	if err != nil || len(seg.Msgs) != 3 {
+		t.Fatalf("got %d PORT_IDs: %v", len(seg.Msgs), err)
+	}
+	ids := map[uint32]string{}
+	for i, m := range seg.Msgs {
+		args, _ := m.Data.List(1)
+		sock, _ := args.Str(0)
+		want, _ := in.Msgs[i].Data.List(1)
+		if w, _ := want.Str(0); sock != w {
+			t.Fatalf("PORT_ID %d for socket %s, asked for %s", i, sock, w)
+		}
+		s1, _ := args.Str(1)
+		id, _ := strconv.ParseInt(s1, 10, 32)
+		if ids[uint32(int32(id))] != "" {
+			t.Fatal("ping id shared")
+		}
+		ids[uint32(int32(id))] = sock
+	}
+	port := uint16(61944)
+	for id, sock := range ids {
+		from := netip.AddrPortFrom(game.Addr(), port)
+		port++
+		out, err := s.HandlePacket(ping(id), from, now.Add(time.Second))
+		if err != nil || len(out) != 1 || len(out[0].Data) == srp.HeaderSize {
+			t.Fatalf("no address for socket %s: %v %v", sock, out, err)
+		}
+		seg, _ := srp.Parse(out[0].Data)
+		args, _ := seg.Msg.Data.List(1)
+		if got, _ := args.Str(0); got != sock {
+			t.Fatalf("address for socket %s, pinged for %s", got, sock)
+		}
+		if got, _ := args.Str(2); got != strconv.Itoa(int(from.Port())) {
+			t.Fatalf("socket %s told port %s, pinged from %d", sock, got, from.Port())
+		}
+		// once per request
+		if out, _ := s.HandlePacket(ping(id), from, now.Add(2*time.Second)); len(out) != 1 || len(out[0].Data) != srp.HeaderSize {
+			t.Fatalf("second ping of socket %s not a bare ACK", sock)
+		}
+	}
+}
+
+// A host whose last ping came from one of its join sockets can still be steered: any socket that pinged
+// with its id counts.
+func TestSteerAfterPingFromAnotherSocket(t *testing.T) {
+	s := newServer()
+	id := connect(t, s, time.Unix(0, 0))
+	s.HandlePacket(ping(id), gamePort, time.Unix(1, 0))
+	other := netip.AddrPortFrom(game.Addr(), 62451)
+	s.HandlePacket(ping(id), other, time.Unix(2, 0))
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s.conn = conn
+	if !s.Steer(gamePort, 9009) {
+		t.Fatal("host not steered after a ping from its join socket")
 	}
 }

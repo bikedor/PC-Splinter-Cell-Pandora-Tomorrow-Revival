@@ -183,6 +183,8 @@ def main(argv):
         m = R_CONN.search(msg)
         if m:
             joiner, host, kind, port, middle, outcome = m.groups()
+            for nm, ad in re.findall(r"(\S+) (\d+\.\d+\.\d+\.\d+):\d+", msg.split(": port ")[0].split("CONN: ", 1)[1]):
+                names.setdefault(ad, nm)
             c = open_conns.get((joiner, host))
             if c:
                 parts = middle.split("; ")
@@ -265,8 +267,8 @@ def main(argv):
     for t, who, after in left:
         print("dropped after match start: %s %s (%ss in)" % (t.strftime("%H:%M:%S"), who, after))
     for ip, ts in pings.items():
-        if len(ts) < 3:
-            continue  # a joiner's login ping, not a host
+        if not steers.get(ip):
+            continue  # never asked to ping a relay port: not a host
         gaps = [(b - a).total_seconds() for a, b in zip(ts, ts[1:])]
         long_gaps = [g for g in gaps if g > 30]
         print("host %s: %d pings, %d PORT_IDs sent, gaps over 30s: %d%s" % (

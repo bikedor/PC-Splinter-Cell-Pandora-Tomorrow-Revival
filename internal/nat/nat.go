@@ -35,6 +35,9 @@ const KeepAliveEvery = 30 * time.Second
 // linebacker's pings went unknown for the rest of the session once their first connection closed).
 const RetiredTimeout = 30 * time.Minute
 
+// HostPort is the UDP port Pandora Tomorrow hosts from; its joining sockets use others.
+const HostPort = 8888
+
 // tick is how often silent clients are looked for.
 const tick = 10 * time.Second
 
@@ -66,6 +69,9 @@ func (s *Server) isPing(data []byte, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := binary.BigEndian.Uint32(data)
+	if c, _ := s.findExtra(id); c != nil {
+		return true
+	}
 	return s.findPing(id) != nil || s.retiredPing(id, now) != nil
 }
 
@@ -95,7 +101,23 @@ type Client struct {
 	// its sockets pings this service from
 	steers    int
 	warnedSym bool
+	// extra are the requests after the first in one segment: a joining game asks for the address of
+	// each of its three sockets at once, and joins only when it has all three or they time out (the
+	// 15 s every join waited, 2026-12-05). Each gets a ping id of its own, so its socket's ping says
+	// which address to send. Never steered: hosting asks for one socket's address.
+	extra []*sockReq
 }
+
+// sockReq is an extra address request (see Client.extra).
+type sockReq struct {
+	req     *gsm.Message
+	pingID  uint32
+	pending bool
+	public  netip.AddrPort
+}
+
+// MaxExtra caps the extra requests kept per connection (a join asks for two more).
+const MaxExtra = 8
 
 // steer notes a PORT_ID sent to move the game's pings, and logs the count at 11 and every 10 after,
 // so a game that stops following them shows next to the number it got. s.mu is held.
@@ -117,6 +139,13 @@ type Server struct {
 	// NextPing gives the relay port a host socket should ping next to keep it open, 0 for this port
 	// (see the relay package); nil: pings stay here.
 	NextPing func(host netip.AddrPort, natAge time.Duration) uint16
+	// EchoPings sends a joining socket's address-request ping back to it, as Ubisoft's NAT service
+	// echoed every ping (ubi-gs-master/homm5/gsnat.py); off by default. Tried 2026-12-05 for the
+	// 15 s a PT game waits after it is told its address before it joins a room: the wait stayed
+	// (16:39:00 -> 16:39:15, 16:41:15 -> 16:41:31), and the echoed socket, which also carries the
+	// first room connection, then pinged this port every 0.25 s and sent game data here instead of
+	// to the host, and that join failed. Never to the game port 8888, which hosts.
+	EchoPings bool
 	// Steered is told every PORT_ID sent to a host's game socket, and the port it names (0: this
 	// port), for the relay's log of whether the host follows them; nil: not told
 	Steered func(host netip.AddrPort, port uint16)
@@ -156,6 +185,18 @@ func (s *Server) findPing(id uint32) *Client {
 		}
 	}
 	return nil
+}
+
+// findExtra finds the extra request a ping id was given to. s.mu is held.
+func (s *Server) findExtra(id uint32) (*Client, *sockReq) {
+	for _, c := range s.clients {
+		for _, r := range c.extra {
+			if r.pingID == id {
+				return c, r
+			}
+		}
+	}
+	return nil, nil
 }
 
 func (s *Server) remove(c *Client, now time.Time) {
@@ -201,6 +242,9 @@ func (s *Server) newPingID() uint32 {
 		used := false
 		for _, c := range s.clients {
 			used = used || c.pingID == id
+			for _, r := range c.extra {
+				used = used || r.pingID == id
+			}
 		}
 		for _, r := range s.retired {
 			used = used || r.pingID == id
@@ -253,6 +297,9 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 	s.Log.Debugf("<- %s PING", from)
 	if len(data) != 4 {
 		return nil, nil
+	}
+	if c, r := s.findExtra(binary.BigEndian.Uint32(data)); c != nil {
+		return s.extraPing(c, r, data, from, now)
 	}
 	c := s.findPing(binary.BigEndian.Uint32(data))
 	if c == nil {
@@ -319,13 +366,56 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 	}
 	ip := told.Addr().Unmap()
 	if !ip.Is4() {
+		s.Log.Warnf("not telling %s its address: %s is not IPv4", c.Addr, told)
 		return nil, nil
 	}
 	msg, err := natReply(c.natReq, msgAddress, binary.BigEndian.Uint32(ip.AsSlice()), int(told.Port()))
 	if err != nil {
 		return nil, err
 	}
+	// the game shows this address in its corner when it hosts (2026-12-05: DOR-TEST showed his relay
+	// address, DORIAN_D ":0"), so say who was told what
+	s.Log.Infof("told %s (pings from %s) its address: %s", c.Addr, from, told)
 	c.pending = false
+	out := []Packet{{c.srp.Respond(nil, msg), c.Addr}}
+	if s.EchoPings && from.Port() != HostPort {
+		out = append(out, Packet{append([]byte(nil), data...), from})
+		s.Log.Infof("echoed the ping of %s, as its game waits for it before it joins", from)
+	}
+	return out, nil
+}
+
+// extraPing handles a ping with an extra request's id: its socket's address, once per request. s.mu
+// is held.
+func (s *Server) extraPing(c *Client, r *sockReq, data []byte, from netip.AddrPort, now time.Time) ([]Packet, error) {
+	c.lastSeen = now
+	told := from
+	if s.Relay != nil {
+		if r.public.IsValid() && r.public != from && r.public.Addr() != from.Addr() {
+			s.Relay.Release(r.public)
+		}
+		a, ok := s.Relay.Observed(from)
+		if !ok {
+			s.Log.Warnf("no relay port for %s", from)
+			return nil, nil
+		}
+		told = a
+	}
+	r.public = from
+	if !r.pending {
+		return []Packet{{c.srp.Ack(), c.Addr}}, nil
+	}
+	ip := told.Addr().Unmap()
+	if !ip.Is4() {
+		s.Log.Warnf("not telling %s its address: %s is not IPv4", c.Addr, told)
+		return nil, nil
+	}
+	msg, err := natReply(r.req, msgAddress, binary.BigEndian.Uint32(ip.AsSlice()), int(told.Port()))
+	if err != nil {
+		return nil, err
+	}
+	r.pending = false
+	s.Log.Infof("told %s (pings from %s) the address of another socket: %s", c.Addr, from, told)
 	return []Packet{{c.srp.Respond(nil, msg), c.Addr}}, nil
 }
 
@@ -364,6 +454,9 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 			return nil, errors.New("not a NAT message")
 		}
 		c.natReq = seg.Msg
+		if !c.pending {
+			s.Log.Infof("%s asks for its address (ping id %x, %s)", from, c.pingID, map[bool]string{true: "a new login", false: "again"}[c.pingID == 0])
+		}
 		c.pending = true
 		if c.pingID == 0 {
 			// the game pings with the id its last connection from this socket got
@@ -377,6 +470,28 @@ func (s *Server) handleSegment(data []byte, from netip.AddrPort, now time.Time) 
 		msg, err := natReply(c.natReq, msgPortID, c.pingID, s.Port)
 		if err != nil {
 			return nil, err
+		}
+		// the other requests of the segment (the other sockets of a joining game) get PORT_IDs of
+		// their own, in the same segment, as the game packed its requests
+		// earlier ones are kept: the game's sockets go on pinging with the ids they were given (unknown
+		// ids every 25 s, 2026-12-05 17:09:43), and their pings keep their relay ports
+		for _, m := range seg.Msgs[1:] {
+			if m.Header.Type != gsm.NAT {
+				continue
+			}
+			if len(c.extra) >= MaxExtra {
+				c.extra = c.extra[1:]
+			}
+			r := &sockReq{req: m, pingID: s.newPingID(), pending: true}
+			more, err := natReply(m, msgPortID, r.pingID, s.Port)
+			if err != nil {
+				continue
+			}
+			c.extra = append(c.extra, r)
+			msg = append(msg, more...)
+		}
+		if len(c.extra) > 0 && len(seg.Msgs) > 1 {
+			s.Log.Infof("%s asks for the addresses of %d more sockets", from, len(c.extra))
 		}
 		out = append(out, Packet{c.srp.Respond(seg, msg), from})
 	}
@@ -396,7 +511,10 @@ func (s *Server) Steer(host netip.AddrPort, port uint16) bool {
 	defer s.mu.Unlock()
 	var c *Client
 	for _, o := range s.clients {
-		if o.natReq != nil && o.Public == host && (c == nil || o.lastSeen.After(c.lastSeen)) {
+		// a game pings with one id from its hosting socket and from the sockets it joined with, so its
+		// last ping can be from another socket: any socket that pinged here counts (2026-12-05 17:10:42:
+		// DOR-TEST hosted from 8888, its join socket 62451 pinged last, and it could not be steered)
+		if o.natReq != nil && (o.Public == host || o.here[host]) && (c == nil || o.lastSeen.After(c.lastSeen)) {
 			c = o
 		}
 	}

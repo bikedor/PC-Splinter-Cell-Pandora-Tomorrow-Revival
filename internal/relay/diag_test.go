@@ -133,38 +133,48 @@ func TestDiagGiveUpKeepsStart(t *testing.T) {
 	}
 }
 
-// A PORT_ID the host does not follow is reported; followed ones count in the summary.
+// A PORT_ID the host does not follow is reported; its NAT-port pings in between are not a miss, and
+// followed ones count in the summary.
 func TestDiagSteer(t *testing.T) {
 	r, lb := diagRelay(t, Diag{Steer: true})
 	_, rh := game(t)
 	r.Observed(rh)
 	r.SetName("127.0.0.1", "HOSTY")
+	back := func(d time.Duration) {
+		r.mu.Lock()
+		r.d.steers[rh].pend[len(r.d.steers[rh].pend)-1].asked = time.Now().Add(-d)
+		r.mu.Unlock()
+	}
 	r.Steered(rh, 9005)
+	back(5 * time.Second)
+	r.Observed(rh) // a NAT-port ping in between: not a miss
+	if w := lb.lines("STEER: "); len(w) != 0 {
+		t.Fatalf("a NAT-port ping was reported: %q", w)
+	}
 	r.mu.Lock()
-	r.d.steers[rh].pend[0].asked = time.Now().Add(-5 * time.Second)
+	r.notePing(rh, 9005, time.Now()) // followed
 	r.mu.Unlock()
-	r.Observed(rh) // pinged the NAT port instead
-	if w := lb.lines("STEER: "); len(w) != 1 || !strings.Contains(w[0], "pinged the NAT port") ||
-		!strings.Contains(w[0], "relay port 9005") {
+	r.Steered(rh, 9006)
+	back(5 * time.Second)
+	r.mu.Lock()
+	r.notePing(rh, 9007, time.Now()) // another relay port: a miss
+	r.mu.Unlock()
+	if w := lb.lines("STEER: "); len(w) != 1 || !strings.Contains(w[0], "pinged relay port 9007") ||
+		!strings.Contains(w[0], "relay port 9006") {
 		t.Fatalf("STEER lines: %q", w)
 	}
-	r.Steered(rh, 0)
+	r.Steered(rh, 9008)
+	back(SteerLost + time.Second)
 	r.mu.Lock()
-	r.d.steers[rh].pend[0].asked = time.Now().Add(-3 * time.Second)
-	r.mu.Unlock()
-	r.Observed(rh) // followed
-	r.mu.Lock()
+	r.steerTick(time.Now()) // not followed in time
 	r.steerSummary(rh, r.d.steers[rh], time.Now())
 	r.mu.Unlock()
-	if s := lb.lines("STEER summary: "); len(s) != 1 || !strings.Contains(s[0], "followed 1 PORT_IDs") ||
-		!strings.Contains(s[0], "pinged elsewhere 1") {
-		t.Fatalf("STEER summary: %q", s)
+	if w := lb.lines("STEER: "); len(w) != 2 || !strings.Contains(w[1], "has not pinged relay port 9008") {
+		t.Fatalf("STEER lines: %q", w)
 	}
-	// a ping right after a PORT_ID may have left before it: not a miss
-	r.Steered(rh, 9006)
-	r.Observed(rh)
-	if n := len(lb.lines("STEER: ")); n != 1 {
-		t.Fatalf("%d STEER warnings, want 1 (a ping within the grace is not a miss)", n)
+	if s := lb.lines("STEER summary: "); len(s) != 1 || !strings.Contains(s[0], "followed 1 PORT_IDs") ||
+		!strings.Contains(s[0], "another relay port 1") {
+		t.Fatalf("STEER summary: %q", s)
 	}
 }
 

@@ -161,6 +161,7 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.BoolVar(&c.RelayDiag.Steer, "relay-steer-log", eb("UBIGS_RELAY_STEER_LOG", true), "log PORT_IDs a host did not follow, and a summary every 10 minutes; log only [UBIGS_RELAY_STEER_LOG]")
 	fs.BoolVar(&c.RelayDiag.Silence, "relay-silence-log", eb("UBIGS_RELAY_SILENCE_LOG", true), "log when one side of a relayed game goes quiet while the other still sends; log only [UBIGS_RELAY_SILENCE_LOG]")
 	fs.BoolVar(&c.RelayDiag.NATMap, "relay-natmap-log", eb("UBIGS_RELAY_NATMAP_LOG", true), "log which public ports a host's pings to relay ports come from; log only [UBIGS_RELAY_NATMAP_LOG]")
+	fs.BoolVar(&c.NATPingEcho, "nat-ping-echo", eb("UBIGS_NAT_PING_ECHO", false), "send a joining socket's NAT ping back to it, as Ubisoft's NAT service did; off: it did not shorten the 15 s join wait, and the echoed socket then sent its first room connection to the NAT port, so that join failed (2026-12-05 16:39, 16:41) [UBIGS_NAT_PING_ECHO]")
 	relayKBps := fs.Float64("relay-max-kbps", ef("UBIGS_RELAY_MAX_KBPS", relay.DefaultBytesPerSecond/1024), "KiB per second the relay forwards to one player [UBIGS_RELAY_MAX_KBPS]")
 	fs.IntVar(&c.Guard.NewAccountsPerIPHour, "max-new-accounts-per-ip-hour", ei("UBIGS_MAX_NEW_ACCOUNTS_PER_IP_HOUR", gd.NewAccountsPerIPHour), "accounts one address may create per hour; 0: no limit [UBIGS_MAX_NEW_ACCOUNTS_PER_IP_HOUR]")
 	maxAccounts := fs.Int("max-accounts", ei("UBIGS_MAX_ACCOUNTS", int(gd.MaxAccounts)), "accounts stored in total; 0: no limit [UBIGS_MAX_ACCOUNTS]")

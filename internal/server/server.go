@@ -58,6 +58,7 @@ type Config struct {
 	RelayPacketsPerS float64
 	RelaySparePool   int
 	RelayDiag        relay.Diag
+	NATPingEcho      bool
 	RelayBytesPerS   float64
 
 	// ServerID overrides the identity kept in the database (UBIGS_SERVER_ID).
@@ -215,7 +216,8 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 	chat := irc.New(log.With("irc"), cfg.SocketTimeout)
 	chat.Allowed = rt.LoggedIn
 	chat.Announces = s.lobby.Announces
-	s.nat = &nat.Server{Log: log.With("nat"), Port: e.Ports.NAT, MaxClients: cfg.MaxNATClients, MaxPerIP: cfg.MaxPerIP}
+	s.nat = &nat.Server{Log: log.With("nat"), Port: e.Ports.NAT, MaxClients: cfg.MaxNATClients, MaxPerIP: cfg.MaxPerIP,
+		EchoPings: cfg.NATPingEcho}
 
 	if cfg.Relay {
 		r, rerr := relay.New(relay.Config{Bind: cfg.Bind, Host: cfg.Host, PortMin: cfg.RelayMin, PortMax: cfg.RelayMax,

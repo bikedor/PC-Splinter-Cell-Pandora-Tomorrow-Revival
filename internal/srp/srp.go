@@ -48,7 +48,11 @@ type Window struct {
 type Segment struct {
 	Header Header
 	Window *Window
-	Msg    *gsm.Message
+	Msg    *gsm.Message // the first message
+	// Msgs are all the messages, in order: a segment can carry several. Pandora Tomorrow packs a joining
+	// game's three address requests (one per socket) into one segment (2026-12-05, capture 20: 41, 41
+	// and 42 bytes in a 124-byte segment).
+	Msgs []*gsm.Message
 }
 
 // Has reports whether the header has a flag.
@@ -82,7 +86,7 @@ func (w Window) Bytes() []byte {
 	return out
 }
 
-// Parse reads a segment: data of exactly a window's size is a window, other data a GS message.
+// Parse reads a segment: data of exactly a window's size is a window, other data GS messages.
 func Parse(b []byte) (*Segment, error) {
 	h, err := ParseHeader(b)
 	if err != nil {
@@ -97,11 +101,23 @@ func Parse(b []byte) (*Segment, error) {
 		if len(data) == WindowSize {
 			s.Window = &Window{u16(data, 0), u16(data, 2), u16(data, 4), u16(data, 6)}
 		} else {
-			msg, err := gsm.Decode(data, nil)
-			if err != nil {
-				return nil, err
+			if len(data) == 0 {
+				if _, err := gsm.Decode(data, nil); err != nil {
+					return nil, err
+				}
 			}
-			s.Msg = msg
+			for len(data) > 0 {
+				msg, err := gsm.Decode(data, nil)
+				if err != nil {
+					if s.Msg != nil {
+						break // keep the messages before it
+					}
+					return nil, err
+				}
+				s.Msgs = append(s.Msgs, msg)
+				data = data[msg.Header.Size:]
+			}
+			s.Msg = s.Msgs[0]
 		}
 	}
 	return s, nil

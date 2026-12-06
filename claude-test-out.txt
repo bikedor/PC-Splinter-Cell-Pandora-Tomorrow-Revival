@@ -1,0 +1,41 @@
+=== go test 
+?   	github.com/DigitalCyberSoft/ubi-gs-go/cmd/roundtrip	[no test files]
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/cmd/ubi-gs	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/accounts	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/cdkey	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/challenge	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/crypto	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/dl	(cached)
+?   	github.com/DigitalCyberSoft/ubi-gs-go/internal/env	[no test files]
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/firewall	(cached)
+?   	github.com/DigitalCyberSoft/ubi-gs-go/internal/gsclient	[no test files]
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/gsconnect	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/gsm	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/guard	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/h5	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/irc	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/limits	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/lobby	(cached)
+?   	github.com/DigitalCyberSoft/ubi-gs-go/internal/logx	[no test files]
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/nat	(cached)
+?   	github.com/DigitalCyberSoft/ubi-gs-go/internal/netsrv	[no test files]
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/ports	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/proxy	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/pt	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/ratings	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/relay	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/router	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/server	(cached)
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/internal/srp	(cached)
+?   	github.com/DigitalCyberSoft/ubi-gs-go/internal/testserver	[no test files]
+?   	github.com/DigitalCyberSoft/ubi-gs-go/internal/testvec	[no test files]
+ok  	github.com/DigitalCyberSoft/ubi-gs-go/tests/conformance	(cached)
+=== test exit 0 
+go version go1.27.4 windows/amd64
+Building ubi-gs-pt.exe ... (first build downloads packages, can take a minute)
+
+Built: ubi-gs-pt.exe
+Start it with start-pt.local.bat
+Logs for each run go in the logs folder.
+Press any key to continue . . . 
+=== done 
