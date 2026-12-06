@@ -219,7 +219,8 @@ def main(argv):
                 print("%s  -- %s" % (ts, x))
                 continue
             c = x
-            mark = "ok " if c.answered is not None and c.answered <= JOIN_GIVE_UP else "XX "
+            spare = (c.outcome or "").startswith("spare")
+            mark = "ok " if c.answered is not None and c.answered <= JOIN_GIVE_UP else ("-- " if spare else "XX ")
             print("%s  %s%s -> %s  port %d  [%s]  %s" % (ts, mark, name(c.joiner), name(c.host),
                                                          c.ports[0], c.how, c.result()))
             for s in c.steps:
@@ -237,9 +238,13 @@ def main(argv):
         d[0] += 1
         d[1] += ok
         d[2] += ok and rescued
+    # spare sockets: unanswered while the host answers another socket of the same player (not failures)
+    spares = [c for c in conns if (c.outcome or "").startswith("spare")]
+    conns = [c for c in conns if c not in spares]
     total = len(conns)
     good = sum(1 for c in conns if c.answered is not None and c.answered <= JOIN_GIVE_UP)
-    print("connections: %d, answered in time: %d, lost: %d" % (total, good, total - good))
+    print("connections: %d, answered in time: %d, lost: %d (spare sockets, not counted: %d)"
+          % (total, good, total - good, len(spares)))
     for k, (n, ok, resc) in sorted(kinds.items(), key=lambda x: -x[1][0]):
         print("  %-28s %3d  answered %3d%s" % (k, n, ok, ("  (%d after a rescue)" % resc) if resc else ""))
     lat = sorted(c.answered for c in conns if c.answered is not None and c.answered <= JOIN_GIVE_UP)
@@ -259,7 +264,8 @@ def main(argv):
         by_host.setdefault(c.host, []).append(c)
     for hs in by_host.values():
         for a, b in zip(hs, hs[1:]):
-            if a.joiner != b.joiner and (b.t - a.t).total_seconds() <= 2:
+            # different players: one player's sockets (joiner ip:port) starting together don't count
+            if a.joiner.split(":")[0] != b.joiner.split(":")[0] and (b.t - a.t).total_seconds() <= 2:
                 close += 1
     if diag_counts:
         print("server diagnostics lines: " + ", ".join("%s %d" % kv for kv in sorted(diag_counts.items())))

@@ -244,3 +244,39 @@ func TestReadiness(t *testing.T) {
 	}
 	_ = net.IPv4zero
 }
+
+// A joiner's second socket, unanswered while the host answers its first, is a spare: no NOT READY, no
+// warning, and its CONN line says spare instead of never answered.
+func TestDiagSpareSocket(t *testing.T) {
+	r, lb := diagRelay(t, Diag{Conn: true, Silence: true})
+	nc, _ := game(t)
+	r.SetNATConn(nc)
+	h, rh := game(t)
+	j1, rj1 := bind(t, "127.0.0.2")
+	j2, rj2 := bind(t, "127.0.0.2")
+	H, _ := r.Observed(rh)
+	J1, _ := r.Observed(rj1)
+	r.Observed(rj2)
+	quiet(r, rj1)
+	quiet(r, rj2)
+	j1.WriteToUDPAddrPort([]byte("x"), H)
+	recv(h, time.Second)
+	h.WriteToUDPAddrPort([]byte("y"), J1)
+	recv(j1, time.Second)
+	j2.WriteToUDPAddrPort([]byte("z"), H)
+	recv(h, time.Second)
+	if v, why := r.Readiness("127.0.0.2"); v != "READY" {
+		t.Fatalf("spare socket made the player %s (%s)", v, why)
+	}
+	r.mu.Lock()
+	r.byReal[rj2].began = time.Now().Add(-JoinGiveUp - time.Second)
+	r.mu.Unlock()
+	r.giveUp(time.Now())
+	if w := lb.lines("has had no answer"); len(w) != 0 {
+		t.Fatalf("warned about a spare socket: %q", w)
+	}
+	conn := lb.lines("CONN: ")
+	if len(conn) == 0 || !strings.Contains(conn[len(conn)-1], "spare") {
+		t.Fatalf("CONN lines %q", conn)
+	}
+}

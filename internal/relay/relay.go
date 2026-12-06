@@ -1348,13 +1348,23 @@ func (r *Relay) giveUp(now time.Time) {
 		if e.began.IsZero() {
 			continue
 		}
+		spare := r.spare(e.real, e.toward)
+		if !e.noAnswer && now.Sub(e.began) >= NoAnswer && spare {
+			e.noAnswer = true
+			r.Log.Debugf("connection %s -> %s has had no answer for %v: a spare socket, the host answers another of the player's",
+				e.real, e.toward, now.Sub(e.began).Round(time.Second))
+		}
 		if !e.noAnswer && now.Sub(e.began) >= NoAnswer {
 			e.noAnswer = true
 			r.Log.Warnf("connection %s -> %s has had no answer for %v (sent %s, relay port %d): the host may not "+
 				"be getting it", e.real, e.toward, now.Sub(e.began).Round(time.Second), e.way, e.port)
 		}
 		if now.Sub(e.began) >= JoinGiveUp {
-			r.finishOn(e, now, fmt.Sprintf("never answered (the player gives up after %v)", JoinGiveUp))
+			if spare {
+				r.finishOn(e, now, "spare: not answered yet, the host answers another socket of this player (it answers this one when a round needs it)")
+			} else {
+				r.finishOn(e, now, fmt.Sprintf("never answered (the player gives up after %v)", JoinGiveUp))
+			}
 			e.began = time.Time{}
 		}
 	}

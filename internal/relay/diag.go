@@ -439,6 +439,9 @@ func (r *Relay) Readiness(ip string) (string, string) {
 		if real.Addr() != a {
 			continue
 		}
+		if (e.held || !e.began.IsZero()) && r.spare(real, e.toward) {
+			continue // a spare socket the host answers when a round needs it
+		}
 		switch {
 		case e.held:
 			verdict, why = "NOT READY", fmt.Sprintf("port %d waiting for %s's ping", e.port, r.who(e.toward))
@@ -455,6 +458,24 @@ func (r *Relay) Readiness(ip string) (string, string) {
 		}
 	}
 	return verdict, why
+}
+
+// spare reports whether the host already answers another socket of player: a joining PT game sends
+// from all three of its sockets, and the host answers each only when a round needs it (2026-12-05:
+// DOR-TEST's 60884 and 60885 went unanswered at the join, then got answers just before match 1 and
+// the Revenge round, while 60883 played). Such a connection is waiting, not failing. r.mu is held.
+func (r *Relay) spare(player, host netip.AddrPort) bool {
+	for k, f := range r.d.flows {
+		if k[0] == host && k[1] != player && k[1].Addr() == player.Addr() && f.n > 0 {
+			return true
+		}
+	}
+	for real, e := range r.byReal {
+		if real != player && real.Addr() == player.Addr() && !e.answeredAt.IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // finishOn ends the connection on e, if one is open. r.mu is held.
