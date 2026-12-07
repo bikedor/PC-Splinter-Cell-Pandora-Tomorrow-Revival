@@ -66,6 +66,16 @@ type relayReady interface {
 	Readiness(ip string) (verdict, why string)
 }
 
+// relayAnswered is a Relay that can tell whether a host sent anything to a player since a time.
+type relayAnswered interface {
+	HostAnswered(playerIP, hostIP string, since time.Time) (answered, known bool)
+}
+
+// LeaveAfterJoin: a player who leaves a room this soon after joining it, before a match started, gets
+// a JOIN line saying whether the host ever answered it: PT gives up on a host that does not answer
+// after about 15 s, but testers also join and leave at once, so the time alone says nothing.
+const LeaveAfterJoin = 60 * time.Second
+
 // LeaveAfterStart: a player who leaves a room this soon after its match started most likely failed to
 // connect to the host for the new map, which the log says.
 const LeaveAfterStart = 60 * time.Second
@@ -238,8 +248,9 @@ type client struct {
 	username string
 	account  *accounts.Account
 	localIP  string
-	lobbyID  int // 0: none
-	roomID   int // 0: none
+	lobbyID  int       // 0: none
+	roomID   int       // 0: none
+	joinedAt time.Time // when it joined its room
 	visitor  bool
 	// playerInfo is the data the game set with SET_PLAYER_INFO
 	playerInfo []byte
@@ -846,6 +857,7 @@ func (l *Lobby) leaveRoom(c *client) {
 		r.nbPlayers = max(0, r.nbPlayers-1)
 	}
 	c.visitor = false
+	l.logEarlyLeave(r, c)
 	if since := time.Since(r.started); !r.started.IsZero() && since < LeaveAfterStart && r.master != c.username {
 		cause := l.leaveCause(r, c)
 		if cause != "" {
@@ -862,6 +874,37 @@ func (l *Lobby) leaveRoom(c *client) {
 	r.noteLeft(c.username)
 	l.sendMemberLeave(c, r.id, remaining)
 	l.sendRoomUpdate(r, nil)
+}
+
+// logEarlyLeave logs a JOIN line for a player leaving a room within LeaveAfterJoin of joining it, before
+// any match started since the join: whether the host answered it, so a failed join shows in the log.
+func (l *Lobby) logEarlyLeave(r *room, c *client) {
+	ra, ok := l.Relay.(relayAnswered)
+	since := time.Since(c.joinedAt)
+	if !ok || c.joinedAt.IsZero() || r.master == c.username || since >= LeaveAfterJoin || r.started.After(c.joinedAt) {
+		return
+	}
+	var host *client
+	for _, m := range l.clients {
+		if m.username == r.master {
+			host = m
+		}
+	}
+	if host == nil {
+		return
+	}
+	answered, known := ra.HostAnswered(c.IP, host.IP, c.joinedAt)
+	switch {
+	case !known:
+		return
+	case answered:
+		l.Log.Infof("JOIN: %s left room %d %v after joining it; the host %s answered it (got in)",
+			c.username, r.id, since.Round(100*time.Millisecond), r.master)
+	default:
+		l.Log.Warnf("JOIN: %s left room %d %v after joining it; the host %s never answered any of its sockets "+
+			"(join failed; its relay connections: %s)", c.username, r.id, since.Round(100*time.Millisecond),
+			r.master, l.connections(c))
+	}
 }
 
 // closeRoom removes a room; its remaining members are back in the lobby, which is told.

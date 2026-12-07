@@ -10,7 +10,14 @@ System\\shadowstrike_static_retail.exe) so online play works with this server.
                      stuck on "Checking CD Key". This server sends the text, so it isn't needed;
                      it only makes the game tolerate such a reply.
 
-Usage:  python patch_game.py <path to shadowstrike_static_retail.exe> [--motd]
+  ping5   (optional, for hosts) The game pings the server every 25 seconds, and on a router or VPN
+                     that only lets in what the PC has sent to, a joining player can only get in
+                     after such a ping. The game gives up on a join after 15 seconds, so a second or
+                     third player can need several tries. --ping5 makes the game ping every 5
+                     seconds (one byte, the 25 in the compare at 10B67CC2). Only the host needs it,
+                     and not at all with UDP port 8888 forwarded. --ping25 puts 25 back.
+
+Usage:  python patch_game.py <path to shadowstrike_static_retail.exe> [--ping5 | --ping25] [--motd]
 The first run saves the untouched exe as shadowstrike_static_retail.exe.orig next to it.
 Running it again is safe: patches already in place are skipped.
 """
@@ -58,6 +65,17 @@ def patch_motd(d):
     return 'motd: empty MOTD replies accepted'
 
 
+def patch_ping(d, secs):
+    o = va2off(d, 0x10B67CC2)
+    cur = bytes(d[o - 2:o + 4])   # sub eax,edx / cmp eax,<secs> / jb
+    if cur[:4] != bytes.fromhex('2bc283f8') or cur[5] != 0x72 or cur[4] not in (25, 5):
+        sys.exit('ping: unexpected bytes at 10B67CC0 (%s); is this Enhanced SCPT Versus 1.4?' % cur.hex())
+    if cur[4] == secs:
+        return 'ping: already every %d s' % secs
+    d[o + 2] = secs
+    return 'ping: every %d s -> every %d s' % (cur[4], secs)
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(args) != 1:
@@ -65,6 +83,10 @@ def main():
     exe = args[0]
     d = bytearray(open(exe, 'rb').read())
     done = [patch_login(d)]
+    if '--ping5' in sys.argv:
+        done.append(patch_ping(d, 5))
+    elif '--ping25' in sys.argv:
+        done.append(patch_ping(d, 25))
     if '--motd' in sys.argv:
         done.append(patch_motd(d))
     backup = exe + '.orig'

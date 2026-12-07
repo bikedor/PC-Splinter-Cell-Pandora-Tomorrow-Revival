@@ -72,6 +72,7 @@ type pending struct {
 
 // steerStats is a host's PORT_ID record since its last summary.
 type steerStats struct {
+	stays                  bool // logged once: sent back to the NAT port, it keeps pinging a relay port
 	pend                   []pending
 	followed, missed, lost int
 	waits                  []time.Duration
@@ -145,7 +146,11 @@ func (r *Relay) holeState(host netip.AddrPort, port uint16, way string, now time
 // the same host that started just before. r.mu is held.
 func (r *Relay) startAttempt(src *endpoint, from, to netip.AddrPort, kind, way string, now time.Time) {
 	if old := src.att; old != nil && !old.done {
-		r.finish(old, now, "ended: its socket started a new connection")
+		if r.spare(old.player, old.host) {
+			r.finish(old, now, "spare: not answered yet, its socket started a new connection (the host answers another socket of this player)")
+		} else {
+			r.finish(old, now, "ended: its socket started a new connection")
+		}
 	}
 	src.att = nil
 	if !r.cfg.Diag.Conn {
@@ -276,7 +281,17 @@ func (r *Relay) steerTick(now time.Time) {
 		if n := len(st.pend); n > 0 {
 			p := st.pend[n-1]
 			st.pend = st.pend[n-1:]
-			if now.Sub(p.asked) >= SteerLost {
+			if p.port == 0 && now.Sub(p.asked) >= SteerLost {
+				// sent back to the NAT port and still pinging a relay port: a socket the game joined
+				// rooms with before it hosted keeps its old spare port (2026-12-06 00:02-00:17,
+				// Wickedness's 61125 on port 9005: a warning every 50 s, and nothing was wrong)
+				if !st.stays {
+					st.stays = true
+					r.Log.Debugf("STEER: %s %s keeps pinging a relay port after it was sent back to the NAT port "+
+						"(harmless: logged once)", r.who(host), host)
+				}
+				st.pend = nil
+			} else if now.Sub(p.asked) >= SteerLost {
 				st.lost++
 				r.Log.Warnf("STEER: %s %s has not pinged %s in the %v since it was asked to (asked %d times)",
 					r.who(host), host, portName(p.port), now.Sub(p.asked).Round(time.Second), p.asks)
@@ -465,17 +480,52 @@ func (r *Relay) Readiness(ip string) (string, string) {
 // DOR-TEST's 60884 and 60885 went unanswered at the join, then got answers just before match 1 and
 // the Revenge round, while 60883 played). Such a connection is waiting, not failing. r.mu is held.
 func (r *Relay) spare(player, host netip.AddrPort) bool {
+	// a socket the host answered before is one the game plays on, not a spare: PT moves to another
+	// socket at each map load (2026-12-07 05:35, linebacker's 1761 played match 2 and reconnected for
+	// the Revenge round; counted as a spare, it waited behind a never-answered one and showed READY)
+	if e := r.byReal[player]; e != nil && e.toward == host && !e.answeredAt.IsZero() {
+		return false
+	}
 	for k, f := range r.d.flows {
 		if k[0] == host && k[1] != player && k[1].Addr() == player.Addr() && f.n > 0 {
 			return true
 		}
 	}
 	for real, e := range r.byReal {
-		if real != player && real.Addr() == player.Addr() && !e.answeredAt.IsZero() {
+		// answered by this host: a connection another host answered (an earlier room) says nothing
+		if real != player && real.Addr() == player.Addr() && e.toward == host && !e.answeredAt.IsZero() {
 			return true
 		}
 	}
 	return false
+}
+
+// HostAnswered is the lobby's hook when a player leaves a room soon after joining it: whether the host
+// at hostIP sent anything to any of the player's sockets since the join. known is false when the relay
+// cannot tell (the flow log is off, or an address does not parse).
+func (r *Relay) HostAnswered(playerIP, hostIP string, since time.Time) (answered, known bool) {
+	p, err1 := netip.ParseAddr(playerIP)
+	h, err2 := netip.ParseAddr(hostIP)
+	if err1 != nil || err2 != nil {
+		return false, false
+	}
+	p, h = p.Unmap(), h.Unmap()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for real, e := range r.byReal {
+		if real.Addr() == p && e.toward.Addr() == h && e.answeredAt.After(since) {
+			return true, true
+		}
+	}
+	if !r.cfg.Diag.Silence {
+		return false, false
+	}
+	for k, f := range r.d.flows {
+		if k[0].Addr() == h && k[1].Addr() == p && f.last.After(since) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // finishOn ends the connection on e, if one is open. r.mu is held.

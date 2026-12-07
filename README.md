@@ -84,6 +84,8 @@ The vanilla game gives the ubi.com connection only 10 seconds from opening the l
 2. Drag `System\shadowstrike_static_retail.exe` from your Enhanced SCPT Versus 1.4 folder onto `game-patches\patch_game.bat`. It saves the untouched exe as `shadowstrike_static_retail.exe.orig`.
 3. `restore_original.bat` (drag the exe onto it) puts the original file back.
 
+**Optional, for hosts without a port forward:** drag the exe onto `game-patches\patch_game_host.bat` instead. It also makes the game ping the server every 5 seconds instead of every 25 (`--ping5`, a 1-byte change), so players joining a host behind a strict router or a VPN get in within a few seconds instead of sometimes needing several tries. Only the host needs it, players who only join don't, and neither does a host with UDP port 8888 forwarded. `python patch_game.py <exe> --ping25` undoes it. The server times each host by its own pings, so patched and unpatched hosts can mix.
+
 `python patch_game.py <exe> --motd` applies an optional MOTD patch, only needed with older servers that answer the MOTD request without text.
 
 ---
@@ -147,10 +149,11 @@ The relay is on by default (`--relay=false` turns it off). The server rewrites t
 - A player's first connection to a host goes out from the NAT port, which the host has just pinged.
 - Once someone has joined, the server asks the host's game to ping a spare relay port with every ping, so the next connection (match start, Revenge, back to the room, another player joining) finds it open and gets in at once.
 - PT opens each new connection from a different socket, so each one gets its own relay port and the host never mistakes it for an earlier one.
+- A joining game sends from three sockets and the host answers one of them until a round needs the others. While another player is still getting in, the host's pings go to that player's ports first, and the spare sockets of players already in the room wait.
 
 **Player setup**
 - **Allow the game through Windows Firewall on both Private and Public networks.** Windows usually treats a VPN connection as Public. With Public blocked, a host on a VPN only answers a new connection after its next ping (up to 25 seconds), and the joiner gets "The game session is no longer available". Fix: Windows Security → Firewall & network protection → Allow an app through firewall → tick Private and Public for the game.
-- **Hosting tip (optional):** forwarding UDP port 8888 to the host's PC on its router lets every relay connection in at once, instead of relying on the host's pings. Not needed, but it makes hosting more reliable on strict routers.
+- **Hosting tip (optional):** forwarding UDP port 8888 to the host's PC on its router lets every relay connection in at once, instead of relying on the host's pings. Not needed, but it makes hosting more reliable on strict routers. Where a forward isn't possible (a VPN), the 5-second ping patch above does much the same.
 - **Restart the game after the server restarts.** The game keeps its old NAT connection, which the restarted server doesn't know, and creating a room fails with "NAT resolution failed".
 
 ### Reading the log
@@ -161,6 +164,7 @@ Each connection through the relay logs `connection A -> B starts (...)`, then `a
 |---|---|
 | `CONN:` | One line per relayed connection: who joined whom, which relay port, whether the host's router had it open (warm/cold), and the outcome. |
 | `JOIN COLLISION:` | Two players started connecting to the same host within 3 s of each other. |
+| `JOIN:` | A player left a room within a minute of joining it: whether the host ever answered it (got in) or never did (the join failed). |
 | `STEER` | A host didn't ping a relay port it was asked to ping, plus a summary every 10 minutes. |
 | `SILENCE:` | One side of a relayed game stopped sending while the other still sends. |
 | `NATMAP:` | Whether a host's router keeps one public port for all relay ports (good) or gives each its own. |
@@ -184,7 +188,7 @@ The test suite covers the room info and player info parsers, the lobby relay log
 
 ## Utility tools
 
-- **`tools/ptlog.py`** — summarises a `-full.log`: connections, join collisions, steering, silences and match starts, with problems flagged `!!`.
+- **`tools/ptlog.py`** — summarises a `-full.log`: connections, join collisions, steering, silences, failed joins and match starts, with problems flagged `!!`.
 - **`tools/cdkey_ping`** — standalone UDP CD key tester. Uses `blowfish.py`, `data.py` and `utils.py` from the original [ubi-gs](https://github.com/michal-kapala/ubi-gs).
 
 ---

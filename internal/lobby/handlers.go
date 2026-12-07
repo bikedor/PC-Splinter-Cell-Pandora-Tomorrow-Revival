@@ -168,6 +168,7 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 			l.leaveRoom(c)
 		}
 		c.roomID = id
+		c.joinedAt = time.Now()
 		l.roomChanged(c)
 		c.visitor = visitor == "1"
 		if c.visitor {

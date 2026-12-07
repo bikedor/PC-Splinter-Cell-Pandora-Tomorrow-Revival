@@ -30,8 +30,12 @@ R_PORT = re.compile(r"relay: relay port (\d+) for " + ADDR + r"(?: \(was (\d+)\)
 R_GOAHEAD = re.compile(r"relay: relay port (\d+): " + ADDR + r" pinged it (\S+) ago, so the waiting connection "
                        + ADDR)
 R_CONN = re.compile(r"relay: CONN: \S+ " + ADDR + r" -> \S+ " + ADDR + r" \(([^)]*)\): port (\d+) (.*?) => (.*)$")
-R_DIAG = re.compile(r"(?:relay|lobby): ((?:JOIN COLLISION|STEER|SILENCE|NATMAP|START)[: ].*)$")
+R_DIAG = re.compile(r"(?:relay|lobby): ((?:JOIN COLLISION|JOIN|STEER|SILENCE|NATMAP|START)[: ].*)$")
+R_JOIN = re.compile(r"JOIN: (\S+) left room (\d+) (\S+) after joining it; the host (\S+) (answered|never answered)")
 R_LEFT = re.compile(r"lobby: (\S+) left room (\d+) ([\d.]+)s after its match started")
+R_ROOM = re.compile(r"lobby: (\S+) joined room (\d+)$")
+R_BACK = re.compile(r"lobby: (\S+) joined lobby \d+$")
+FAILED_JOIN = 20     # seconds: back in the lobby this soon after joining a room, the join failed
 R_LOBBY = re.compile(r"lobby: (.* (?:created|joined|started the game of) room \d+|room \d+ closed|"
                      r"rated match \d+ (?:started|finished)[^:]*)")
 
@@ -97,6 +101,9 @@ def main(argv):
     pinged_ports = {}    # host ip -> [(time, port)] for pings at relay ports
     left = []
     diag_counts = {}
+    in_room = {}         # player -> (time, room) of its latest "joined room"
+    failed = []          # (time, player, room, seconds): joins that fell back to the lobby (old logs)
+    joins = []           # (time, player, room, after, answered): the server's JOIN lines
 
     lines = []
     for f in files:
@@ -185,7 +192,10 @@ def main(argv):
             joiner, host, kind, port, middle, outcome = m.groups()
             for nm, ad in re.findall(r"(\S+) (\d+\.\d+\.\d+\.\d+):\d+", msg.split(": port ")[0].split("CONN: ", 1)[1]):
                 names.setdefault(ad, nm)
-            c = open_conns.get((joiner, host))
+            # the CONN line of a connection its socket replaced arrives after the new one started: match
+            # it by its first port
+            c = next((x for x in reversed(conns) if x.joiner == joiner and x.host == host and x.outcome is None
+                      and x.ports[0] == int(port)), None) or open_conns.get((joiner, host))
             if c:
                 parts = middle.split("; ")
                 c.how, c.outcome = parts[0], outcome
@@ -198,7 +208,11 @@ def main(argv):
             text = m.group(1)
             kind = text.split(":")[0].split(" summary")[0]
             diag_counts[kind] = diag_counts.get(kind, 0) + 1
-            events.append((t, "evt", ("!! " if kind in ("JOIN COLLISION", "STEER") and "summary" not in text else "") + text))
+            j = R_JOIN.search(text)
+            if j:
+                joins.append((t, j.group(1), j.group(2), j.group(3), j.group(4) == "answered"))
+            bad = (kind in ("JOIN COLLISION", "STEER") and "summary" not in text) or (j and j.group(5) != "answered")
+            events.append((t, "evt", ("!! " if bad else "") + text))
             continue
         m = R_LEFT.search(msg)
         if m:
@@ -206,6 +220,19 @@ def main(argv):
             events.append((t, "evt", "!! %s left room %s %ss after the match started (dropped or backed out)"
                            % (m.group(1), m.group(2), m.group(3))))
             continue
+        m = R_BACK.search(msg)
+        if m:
+            # the game gives up on a host that does not answer after 15 s and returns to the lobby
+            j = in_room.pop(m.group(1), None)
+            if j and (t - j[0]).total_seconds() <= FAILED_JOIN:
+                after = (t - j[0]).total_seconds()
+                failed.append((j[0], m.group(1), j[1], after))
+                events.append((t, "evt", "%s is back in the lobby %.0fs after joining room %s"
+                               % (m.group(1), after, j[1])))
+            continue
+        m = R_ROOM.search(msg)
+        if m:
+            in_room[m.group(1)] = (t, m.group(2))
         m = R_LOBBY.search(msg)
         if m:
             events.append((t, "evt", m.group(1)))
@@ -270,6 +297,16 @@ def main(argv):
     if diag_counts:
         print("server diagnostics lines: " + ", ".join("%s %d" % kv for kv in sorted(diag_counts.items())))
     print("simultaneous starts (two joiners within 2s toward one host): %d" % close)
+    if joins:
+        bad = [x for x in joins if not x[4]]
+        print("quick leaves (left a room within 60s of joining): %d, of which the host never answered: %d"
+              % (len(joins), len(bad)))
+        for t, who, room, after, ok in bad:
+            print("  failed join: %s %s -> room %s, left after %s" % (t.strftime("%H:%M:%S"), who, room, after))
+    elif failed:
+        # logs from servers without JOIN lines: only the timing, which a tester leaving at once also gives
+        print("quick leaves (back in the lobby within %ds of joining; this log can't tell failed joins "
+              "from players who left on purpose): %d" % (FAILED_JOIN, len(failed)))
     for t, who, after in left:
         print("dropped after match start: %s %s (%ss in)" % (t.strftime("%H:%M:%S"), who, after))
     for ip, ts in pings.items():
