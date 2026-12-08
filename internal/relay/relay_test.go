@@ -501,7 +501,7 @@ func TestRestartTakesSpare(t *testing.T) {
 	h.WriteToUDPAddrPort([]byte{1, 2, 3, 4}, netip.AddrPortFrom(H.Addr(), spare))
 	time.Sleep(50 * time.Millisecond)
 	r.mu.Lock()
-	r.byReal[rj1].seen = time.Now().Add(-time.Minute)
+	r.byReal[rj1].seen, r.byReal[rj1].active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute)
 	r.mu.Unlock()
 	j1.WriteToUDPAddrPort([]byte("again"), H)
 	got, from, ok := recv(h, time.Second)
@@ -528,7 +528,7 @@ func TestDescribe(t *testing.T) {
 		t.Fatalf("Describe of an address with no ports = %q, want none", got)
 	}
 	r.mu.Lock()
-	r.byReal[rj].seen = time.Now().Add(-time.Minute) // quiet: its next datagram starts a connection
+	r.byReal[rj].seen, r.byReal[rj].active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute) // quiet: its next datagram starts a connection
 	r.mu.Unlock()
 	j.WriteToUDPAddrPort([]byte("hello"), H)
 	time.Sleep(50 * time.Millisecond)
@@ -558,7 +558,7 @@ func TestRestartStaleSpare(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond) // the relay notes the datagram after sending it
 	r.mu.Lock()
-	r.byReal[rj1].seen = time.Now().Add(-time.Minute)
+	r.byReal[rj1].seen, r.byReal[rj1].active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute)
 	r.mu.Unlock()
 	j1.WriteToUDPAddrPort([]byte("again"), H)
 	got, from, ok := recv(h, time.Second)
@@ -583,7 +583,7 @@ func TestFirstConnectionAfterPing(t *testing.T) {
 	r.Observed(rh) // a host pings every 25 s
 	r.Observed(rj1)
 	r.mu.Lock()
-	r.byReal[rj1].seen = time.Now().Add(-15 * time.Second)
+	r.byReal[rj1].seen, r.byReal[rj1].active = time.Now().Add(-15*time.Second), time.Now().Add(-15*time.Second)
 	r.mu.Unlock()
 	j1.WriteToUDPAddrPort([]byte("join"), H)
 	if got, from, ok := recv(h, time.Second); !ok || got != "join" || from != natAddr {
@@ -612,7 +612,7 @@ func TestRescueColdConnection(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	r.mu.Lock()
-	r.byReal[rj1].seen = time.Now().Add(-time.Minute)
+	r.byReal[rj1].seen, r.byReal[rj1].active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute)
 	r.mu.Unlock()
 	j1.WriteToUDPAddrPort([]byte("again"), H)
 	_, cold, ok := recv(h, time.Second)
@@ -673,7 +673,7 @@ func TestRescueColdRetry(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	r.mu.Lock()
-	r.byReal[rj1].seen = time.Now().Add(-time.Minute)
+	r.byReal[rj1].seen, r.byReal[rj1].active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute)
 	r.mu.Unlock()
 	j1.WriteToUDPAddrPort([]byte("again"), H)
 	_, cold, ok := recv(h, time.Second)

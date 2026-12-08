@@ -210,7 +210,7 @@ def main(argv):
             diag_counts[kind] = diag_counts.get(kind, 0) + 1
             j = R_JOIN.search(text)
             if j:
-                joins.append((t, j.group(1), j.group(2), j.group(3), j.group(4) == "answered"))
+                joins.append((t, j.group(1), j.group(2), j.group(3), j.group(5) == "answered"))
             bad = (kind in ("JOIN COLLISION", "STEER") and "summary" not in text) or (j and j.group(5) != "answered")
             events.append((t, "evt", ("!! " if bad else "") + text))
             continue

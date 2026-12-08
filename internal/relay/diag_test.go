@@ -24,6 +24,12 @@ func (l *logBuf) Write(p []byte) (int, error) {
 	return l.b.Write(p)
 }
 
+func (l *logBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 func (l *logBuf) lines(prefix string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -49,7 +55,7 @@ func quiet(r *Relay, socks ...netip.AddrPort) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, s := range socks {
-		r.byReal[s].seen = time.Now().Add(-time.Minute)
+		r.byReal[s].seen, r.byReal[s].active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute)
 	}
 }
 
@@ -561,5 +567,40 @@ func TestColdOKFromRealAnswer(t *testing.T) {
 	r.mu.Unlock()
 	if marked {
 		t.Fatal("an answer on a port the host had just pinged marked it")
+	}
+}
+
+// With the 5-second ping patch every socket pings the NAT service every 5 s. Those pings must not count
+// as traffic: a socket whose game traffic stopped for longer than RestartIdle starts a new connection
+// when it sends again, however recently it pinged (2026-12-07 evening: no connection was ever noticed,
+// so joins got no steering priority, no rescue and no diagnostics).
+func TestPingsDoNotHideQuiet(t *testing.T) {
+	r, lb := diagRelay(t, Diag{Conn: true})
+	hc, rh := game(t)
+	pc, rp := bind(t, "127.0.0.2")
+	H, _ := r.Observed(rh)
+	r.Observed(rp)
+	pc.WriteToUDPAddrPort([]byte("hello"), H)
+	_, P, ok := recv(hc, 2*time.Second)
+	if !ok {
+		t.Fatal("host got nothing")
+	}
+	hc.WriteToUDPAddrPort([]byte("answer"), P)
+	recv(pc, 2*time.Second)
+	starts := strings.Count(lb.String(), " starts (")
+	// game traffic stopped a minute ago, but the socket kept pinging the NAT service
+	r.mu.Lock()
+	e := r.byReal[rp]
+	e.seen, e.active = time.Now().Add(-time.Minute), time.Now().Add(-time.Minute)
+	r.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		r.Observed(rp)
+	}
+	pc.WriteToUDPAddrPort([]byte("again"), H)
+	if _, _, ok := recv(hc, 2*time.Second); !ok {
+		t.Fatal("host got nothing the second time")
+	}
+	if n := strings.Count(lb.String(), " starts ("); n != starts+1 {
+		t.Fatalf("the socket sent again after a minute without game traffic (pinging all along): want a new connection, got %d starts after %d\n%s", n, starts, lb.String())
 	}
 }

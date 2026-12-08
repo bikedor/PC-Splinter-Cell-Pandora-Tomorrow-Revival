@@ -100,10 +100,15 @@ type Relay struct {
 }
 
 type endpoint struct {
-	real   netip.AddrPort
-	port   uint16
-	conn   *net.UDPConn
-	seen   time.Time // last ping or traffic
+	real netip.AddrPort
+	port uint16
+	conn *net.UDPConn
+	seen time.Time // last ping or traffic
+	// active is the socket's last game traffic either way (not its NAT pings): how long a socket was quiet
+	// before it sends again is measured from it. With the 5-second ping patch every socket of every player
+	// pings the NAT service every 5 s, so measured from seen no socket was ever quiet and no new connection
+	// was ever noticed (2026-12-07 evening: 13 connections in 18 hours of 2v2 rooms)
+	active time.Time
 	tokens float64
 	bytes  float64
 	refill time.Time
@@ -378,14 +383,14 @@ const RestartIdle = 10 * time.Second
 // as it would any new one. A spare the host has not pinged lately is still used, and the host is
 // steered to it. r.mu is held.
 func (r *Relay) restart(src, dst *endpoint, host netip.AddrPort, now time.Time) *endpoint {
-	if src.sent.IsZero() || now.Sub(src.seen) < RestartIdle || src.spareFor.IsValid() || src.hosting(now) || !dst.hosting(now) {
+	if src.sent.IsZero() || now.Sub(src.active) < RestartIdle || src.spareFor.IsValid() || src.hosting(now) || !dst.hosting(now) {
 		return src // a socket that has only pinged (2026-12-05 02:54: a first join was moved off the NAT port)
 	}
 	if t, ok := r.opened[opening{host, src.port}]; ok && now.Sub(t) <= SpareFresh {
 		return src // the host pinged its port lately
 	}
 	if pe := r.takePool(host); pe != nil {
-		quiet := now.Sub(src.seen).Round(time.Second)
+		quiet := now.Sub(src.active).Round(time.Second)
 		old := src.port
 		r.rehome(src, pe, host, now)
 		r.Log.Infof("relay port %d for %s (was %d): its socket came back after %v quiet, so its new connection "+
@@ -399,7 +404,7 @@ func (r *Relay) restart(src, dst *endpoint, host netip.AddrPort, now time.Time) 
 		}
 	}
 	real := src.real
-	quiet := now.Sub(src.seen).Round(time.Second)
+	quiet := now.Sub(src.active).Round(time.Second)
 	r.rehome(src, sp, host, now)
 	if t, ok := r.opened[opening{host, sp.port}]; ok && now.Sub(t) <= SpareFresh {
 		r.Log.Infof("relay port %d for %s (was %d): its socket came back after %v quiet, so its new connection "+
@@ -495,7 +500,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 			r.step(src, now, "the host pinged %d, goes ahead", src.port)
 			return src, false
 		}
-		src.seen = now // still the same connection, not one coming back after a quiet spell
+		src.seen, src.active = now, now // still the same connection, not one coming back after a quiet spell
 		if r.waiting(host) == src {
 			r.steerFor(src, host, now)
 		}
@@ -517,7 +522,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 	old, waited := src.port, now.Sub(src.began).Round(100*time.Millisecond)
 	if pe := r.takePool(host); pe != nil {
 		r.rehome(src, pe, host, now)
-		pe.began, pe.toward, pe.way, pe.sent = src.began, src.toward, src.way, src.sent
+		pe.began, pe.toward, pe.way, pe.sent, pe.active = src.began, src.toward, src.way, src.sent, src.active
 		r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged, "+
 			"so it moves to a spare the host pinged and the relay kept open", pe.port, pe.real, old, host, waited)
 		r.step(pe, now, "no answer on %d, moves to kept-open spare %d", old, pe.port)
@@ -550,7 +555,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 				return src, false
 			}
 			r.rehome(src, e, host, now)
-			e.began, e.toward, e.way, e.sent = src.began, src.toward, src.way, src.sent
+			e.began, e.toward, e.way, e.sent, e.active = src.began, src.toward, src.way, src.sent, src.active
 			e.coldTry, e.coldSince = true, now
 			r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged, "+
 				"and its next ping is due in %v, so it tries again from a fresh port",
@@ -565,7 +570,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 		}
 	}
 	r.rehome(src, sp, host, now)
-	sp.began, sp.toward, sp.way, sp.sent = src.began, src.toward, src.way, src.sent
+	sp.began, sp.toward, sp.way, sp.sent, sp.active = src.began, src.toward, src.way, src.sent, src.active
 	if !hold {
 		r.Log.Infof("relay port %d for %s (was %d): %s did not answer it for %v from a port it had not pinged, "+
 			"so it moves to the host's spare, pinged lately", sp.port, src.real, old, host, waited)
@@ -954,7 +959,7 @@ func (r *Relay) forward(dst *endpoint) {
 			}
 		}
 		r.mu.Lock()
-		quiet := start.Sub(src.seen)
+		quiet := start.Sub(src.active) // zero active (only pinged so far): as good as never sent
 		src = r.restart(src, dst, real, start)
 		src, held := r.rescue(src, dst, real, start)
 		r.mu.Unlock()
@@ -1001,8 +1006,8 @@ func (r *Relay) forward(dst *endpoint) {
 			s.Bytes += uint64(n)
 			s.Delay += delay
 		}
-		dst.seen = start
-		src.seen = start
+		dst.seen, dst.active = start, start
+		src.seen, src.active = start, start
 		r.noteFlow(from, real, start)
 		r.mu.Unlock()
 	}
