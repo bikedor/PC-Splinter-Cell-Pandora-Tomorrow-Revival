@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,10 @@ type Config struct {
 
 	Guard     guard.Config
 	PruneDays int
+	// DedicatedRooms turns on the Pandora Tomorrow dedicated server rooms of DedicatedFile (off: the file
+	// isn't read). A missing or bad file, or a bad entry, is logged and costs only those rooms.
+	DedicatedRooms bool
+	DedicatedFile  string
 
 	FirewallCheck bool
 
@@ -295,6 +300,10 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.relay.Run(ctx.Done()) }()
 	}
+	if list := loadDedicated(cfg, log); len(list) > 0 {
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.lobby.RunDedicated(list, ctx.Done()) }()
+	}
 	if cfg.PruneDays > 0 {
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.prune(ctx) }()
@@ -418,4 +427,24 @@ func (s *Server) Shutdown() {
 			s.log.Errorf("closing the accounts database: %v", err)
 		}
 	}
+}
+
+// loadDedicated is the dedicated server allowlist when dedicated rooms are on. Nothing in the file can
+// stop the server: a problem is logged and leaves those rooms unlisted.
+func loadDedicated(cfg Config, log *logx.Logger) []lobby.Dedicated {
+	if !cfg.DedicatedRooms {
+		log.Infof("dedicated rooms: off (--dedicated-rooms)")
+		return nil
+	}
+	data, err := os.ReadFile(cfg.DedicatedFile)
+	if err != nil {
+		log.Warnf("dedicated rooms: on, but the allowlist can't be read: %v; no dedicated rooms", err)
+		return nil
+	}
+	list, errs := lobby.ParseDedicated(data)
+	for _, e := range errs {
+		log.Warnf("dedicated rooms: %s: %v (skipped)", cfg.DedicatedFile, e)
+	}
+	log.Infof("dedicated rooms: on, %d allowlisted in %s", len(list), cfg.DedicatedFile)
+	return list
 }

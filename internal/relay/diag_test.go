@@ -604,3 +604,39 @@ func TestPingsDoNotHideQuiet(t *testing.T) {
 		t.Fatalf("the socket sent again after a minute without game traffic (pinging all along): want a new connection, got %d starts after %d\n%s", n, starts, lb.String())
 	}
 }
+
+// A host whose router or VPN gives each server port its own public port (2026-12-08, linebacker) pings a
+// relay port from another public port than the one it uses with the NAT service, and only lets that relay
+// port in on that public port. The relay must send that port's traffic there and take what comes back
+// from there as the host's.
+func TestHostPerPortMapping(t *testing.T) {
+	r, lb := diagRelay(t, Diag{Conn: true, NATMap: true})
+	r.Ping = func(data []byte, from netip.AddrPort, port uint16) bool { return string(data) == "PING" }
+	hc, rh := game(t)             // the host's game socket as the NAT service sees it
+	hp, _ := bind(t, "127.0.0.1") // the same socket as its router presents it to one relay port
+	pc, rp := bind(t, "127.0.0.2")
+	H, _ := r.Observed(rh)
+	r.Observed(rp)
+	r.mu.Lock()
+	r.byReal[rh].pinged = time.Now()
+	r.mu.Unlock()
+	pc.WriteToUDPAddrPort([]byte("hello"), H)
+	_, P, ok := recv(hc, 2*time.Second)
+	if !ok {
+		t.Fatal("host got nothing")
+	}
+	// the host pings the player's relay port through its other public port
+	hp.WriteToUDPAddrPort([]byte("PING"), P)
+	time.Sleep(100 * time.Millisecond)
+	pc.WriteToUDPAddrPort([]byte("again"), H)
+	if msg, from, ok := recv(hp, 2*time.Second); !ok || msg != "again" || from != P {
+		t.Fatalf("after the host pinged relay port %v from its other public port, the player's datagram should reach it there: got %q from %v (%v)\n%s", P, msg, from, ok, lb.String())
+	}
+	hp.WriteToUDPAddrPort([]byte("answer"), P)
+	if msg, _, ok := recv(pc, 2*time.Second); !ok || msg != "answer" {
+		t.Fatalf("the host's answer through that port should reach the player: got %q (%v)\n%s", msg, ok, lb.String())
+	}
+	if !strings.Contains(lb.String(), "reaches") {
+		t.Fatalf("no log line about the port mapping\n%s", lb.String())
+	}
+}

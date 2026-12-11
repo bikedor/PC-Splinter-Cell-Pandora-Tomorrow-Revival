@@ -173,6 +173,8 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.BoolVar(&o.quiet, "quiet", eb("UBIGS_QUIET", false), "log warnings and errors only [UBIGS_QUIET]")
 	fs.BoolVar(&o.verbose, "verbose", eb("UBIGS_VERBOSE", false), "log every message (passwords and key data left out) [UBIGS_VERBOSE]")
 	fs.StringVar(&o.logDir, "log-dir", env("UBIGS_LOG_DIR", "logs"), "folder for the log files (a full log and an events log per run); \"off\" for none [UBIGS_LOG_DIR]")
+	fs.BoolVar(&c.DedicatedRooms, "dedicated-rooms", eb("UBIGS_DEDICATED_ROOMS", false), "list the Pandora Tomorrow dedicated servers of --dedicated-file as rooms while they answer; off: the file isn't read [UBIGS_DEDICATED_ROOMS]")
+	fs.StringVar(&c.DedicatedFile, "dedicated-file", env("UBIGS_DEDICATED_FILE", "dedicated.json"), "the dedicated server allowlist (JSON, see lobby.Dedicated); bad entries are logged and skipped [UBIGS_DEDICATED_FILE]")
 	fs.BoolVar(&o.version, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return nil, err

@@ -225,6 +225,8 @@ type Lobby struct {
 	RoomChanged func(name string)
 	// MaxRooms is the most rooms open at once; a CREATE_ROOM beyond it is refused.
 	MaxRooms int
+	// Probe asks a dedicated server's game for its status (nil: the package's Probe).
+	Probe func(a netip.AddrPort, timeout time.Duration) (DedicatedStatus, bool)
 
 	mu          sync.Mutex
 	clients     []*client
@@ -244,6 +246,7 @@ type game struct {
 
 type client struct {
 	*netsrv.GSClient
+	gone     bool // its connection closed (a leave now is a drop)
 	typed    string
 	username string
 	account  *accounts.Account
@@ -277,6 +280,7 @@ func (l *Lobby) Serve(conn *netsrv.Conn) {
 				break
 			}
 		}
+		c.gone = true
 		l.leaveLobby(c)
 		l.closeUnjoined(c)
 		for _, o := range l.clients {
@@ -617,6 +621,10 @@ func (l *Lobby) entryOwner(r *room, p *h5.PlayerInfo) *client {
 }
 
 func (l *Lobby) master(r *room) *client {
+	if r.dedicated {
+		// its master is the server's name, never a player's: a player who took that name isn't its host
+		return nil
+	}
 	for _, c := range l.roomMembers(r.id) {
 		if c.username == r.master {
 			return c
@@ -793,6 +801,11 @@ func (l *Lobby) sendGroupInfo(c *client, groupID, flags int) {
 	for i, m := range members {
 		list[i] = l.memberInfo(m, c, groupID)
 	}
+	if r := l.findRoom(groupID); r != nil {
+		if host, ok := l.dedicatedHost(r); ok {
+			list = append(list, host)
+		}
+	}
 	l.send(c, gsm.LobbyGroupInfo, dl.List{dl.S(strconv.Itoa(groupID)), dl.S(strconv.Itoa(flags)), data,
 		dl.L(children...), dl.L(list...)})
 }
@@ -832,6 +845,7 @@ func (l *Lobby) joinRoomMembers(c *client, r *room) {
 	}
 	l.sendMemberJoin(c, r.id, l.roomMembers(r.id))
 	l.sendRoomUpdate(r, c)
+	l.dedicatedJoined(c, r)
 }
 
 // roomChanged tells RoomChanged that the client joined or left a room.
@@ -856,6 +870,13 @@ func (l *Lobby) leaveRoom(c *client) {
 	} else {
 		r.nbPlayers = max(0, r.nbPlayers-1)
 	}
+	if r.dedicated {
+		how := "left"
+		if c.gone {
+			how = "dropped (connection closed)"
+		}
+		l.Log.Infof("dedicated room %d: %s %s, %d/%d players", r.id, c.username, how, r.nbPlayers, r.maxPlayers)
+	}
 	c.visitor = false
 	l.logEarlyLeave(r, c)
 	if since := time.Since(r.started); !r.started.IsZero() && since < LeaveAfterStart && r.master != c.username {
@@ -867,7 +888,7 @@ func (l *Lobby) leaveRoom(c *client) {
 			"(its relay connections: %s)%s", c.username, r.id, since.Round(100*time.Millisecond), l.connections(c), cause)
 	}
 	remaining := l.roomMembers(r.id)
-	if r.master == c.username || len(remaining) == 0 {
+	if !r.dedicated && (r.master == c.username || len(remaining) == 0) {
 		l.closeRoom(r, remaining)
 		return
 	}
@@ -881,7 +902,7 @@ func (l *Lobby) leaveRoom(c *client) {
 func (l *Lobby) logEarlyLeave(r *room, c *client) {
 	ra, ok := l.Relay.(relayAnswered)
 	since := time.Since(c.joinedAt)
-	if !ok || c.joinedAt.IsZero() || r.master == c.username || since >= LeaveAfterJoin || r.started.After(c.joinedAt) {
+	if !ok || r.dedicated || c.joinedAt.IsZero() || r.master == c.username || since >= LeaveAfterJoin || r.started.After(c.joinedAt) {
 		return
 	}
 	var host *client

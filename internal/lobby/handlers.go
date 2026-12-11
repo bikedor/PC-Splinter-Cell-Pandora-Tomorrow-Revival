@@ -138,6 +138,9 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 				if r.parentID == id {
 					lst, _ := l.roomList(r, c).List()
 					l.send(c, gsm.LobbyNewGroup, lst)
+					if r.dedicated {
+						l.sendRoomInfo(r, c)
+					}
 				}
 			}
 		}, nil
@@ -163,6 +166,9 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 		if c.roomID != id && len(l.roomMembers(id)) >= MaxRoomMembers {
 			return nil, nil, refuse(gsm.LobbyErrNoMoreMembers, "JOIN_ROOM refused: room %d is full", id)
 		}
+		if r.dedicated && c.roomID != id && visitor != "1" && r.nbPlayers >= r.maxPlayers {
+			return nil, nil, refuse(gsm.LobbyErrNoMoreMembers, "JOIN_ROOM refused: dedicated room %d is full", id)
+		}
 		res := gsm.LobbyReply(req, dl.List{dl.S(gsm.ResultSuccess), dl.L(dl.S(strconv.Itoa(int(sub))), dl.L(args[0]))})
 		if c.roomID != 0 {
 			l.leaveRoom(c)
@@ -177,6 +183,9 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 			r.nbPlayers++
 		}
 		l.Log.Infof("%s joined room %d", c.name(), id)
+		if r.dedicated {
+			l.Log.Infof("dedicated room %d: %s joined, %d/%d players", id, c.username, r.nbPlayers, r.maxPlayers)
+		}
 		// the game takes the room from this GROUP_INFO, but ignores its members until the join reply
 		l.sendGroupInfo(c, id, flags)
 		return res, func() { l.joinRoomMembers(c, r) }, nil
@@ -236,6 +245,10 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 			// a success would leave the game waiting for GAME_STARTED
 			return nil, nil, refuse(gsm.LobbyErrGroupNotExist, "GAME_READY refused: no room %d", id)
 		}
+		if r.dedicated {
+			// the dedicated server's game runs already: GAME_STARTED from a player would send the room to it
+			return nil, nil, refuse(gsm.LobbyErrNotMaster, "GAME_READY refused: %s is in dedicated room %d", c.name(), r.id)
+		}
 		res := gsm.LobbyGroup(req)
 		l.noteGame(r)
 		l.Log.Infof("%s started the game of room %d", c.name(), id)
@@ -260,6 +273,9 @@ func (l *Lobby) lobbyMsg(c *client, req *gsm.Message) (*gsm.Message, func(), err
 		if r == nil {
 			// a success would leave the game waiting for MATCH_STARTED
 			return nil, nil, refuse(gsm.LobbyErrGroupNotExist, "START_MATCH refused: no room %d", id)
+		}
+		if r.dedicated {
+			return nil, nil, refuse(gsm.LobbyErrNotMaster, "START_MATCH refused: %s is in dedicated room %d", c.name(), r.id)
 		}
 		res := gsm.LobbyGroup(req)
 		m := &Match{ID: l.nextMatchID, Room: r.id, Values: map[string]dl.List{},
@@ -461,8 +477,8 @@ func (l *Lobby) configUpdate(c *client, req *gsm.Message, args dl.List) (*gsm.Me
 	if r == nil {
 		return nil, nil, refuse(gsm.LobbyErrGroupNotExist, "room %d not found on GROUP_CONFIG_UPDATE_RES", id)
 	}
-	if r.master != c.username {
-		// only the host configures its room
+	if r.dedicated || r.master != c.username {
+		// only the host configures its room (a dedicated room's is the server)
 		return nil, nil, refuse(gsm.LobbyErrNotMaster, "%s is not the host of room %d", c.name(), id)
 	}
 	idx := 2

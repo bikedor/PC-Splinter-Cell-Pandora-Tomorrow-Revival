@@ -1,0 +1,12 @@
+[
+  {
+    "id": 501,
+    "name": "SCPT Dedicated Test",
+    "master": "SCPT-DS1",
+    "addr": "38.49.215.69:8888",
+    "probe": "127.0.0.1:8889",
+    "map_id": "MHO05",
+    "map_name": "Mount Hospital",
+    "max_players": 4
+  }
+]

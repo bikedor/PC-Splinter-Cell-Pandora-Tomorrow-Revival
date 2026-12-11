@@ -80,12 +80,20 @@ type Relay struct {
 	allowed map[[2]netip.Addr]time.Time // cache of Peers answers
 	warned  map[string]time.Time        // last log of a kind of drop
 	// natConn is the NAT service's socket, which every player's game socket keeps open (nil: unused)
-	natConn  *net.UDPConn
-	links    map[netip.AddrPort]*link       // by the host's game socket: the joiner delivered from the NAT port
-	last     map[netip.AddrPort]uint16      // the relay port a real socket last had, to give it back
-	former   map[uint16]netip.AddrPort      // the real socket a freed relay port belonged to
-	pairs    map[[2]netip.AddrPort]string   // first datagram logged, by sender and receiver
-	opened   map[opening]time.Time          // a real socket sent to a relay port: its router lets that port in
+	natConn *net.UDPConn
+	links   map[netip.AddrPort]*link     // by the host's game socket: the joiner delivered from the NAT port
+	last    map[netip.AddrPort]uint16    // the relay port a real socket last had, to give it back
+	former  map[uint16]netip.AddrPort    // the real socket a freed relay port belonged to
+	pairs   map[[2]netip.AddrPort]string // first datagram logged, by sender and receiver
+	opened  map[opening]time.Time        // a real socket sent to a relay port: its router lets that port in
+	// A host whose router or VPN gives each server port its own public port (NATMAP "different public
+	// ports") pings relay port P from a public port of its own, not from the one its game uses with the
+	// NAT service; its router only lets P in on that port. hostOut is where a relay port reaches the host
+	// (key: host's game address, relay port), hostIn the other way (key: that public port, relay port).
+	// 2026-12-08: linebacker on a VPN hosted, every connection but the first went to his NAT-service
+	// port and was dropped, and DORIAN_D lost the game at each map load.
+	hostOut  map[opening]netip.AddrPort
+	hostIn   map[opening]netip.AddrPort
 	steered  map[opening]time.Time          // last steer of a host socket to a relay port
 	deferred map[opening]time.Time          // last log line of a steer left for later (see steerFor)
 	needAt   map[netip.AddrPort]time.Time   // by host socket: when a player last had to get in (see needy)
@@ -217,7 +225,7 @@ func New(cfg Config, log *logx.Logger) (*Relay, error) {
 	r := &Relay{cfg: cfg, Log: log, byReal: map[netip.AddrPort]*endpoint{}, byPort: map[uint16]*endpoint{},
 		next: cfg.PortMin, routes: map[netip.Addr]netip.Addr{}, allowed: map[[2]netip.Addr]time.Time{}, warned: map[string]time.Time{},
 		links: map[netip.AddrPort]*link{}, last: map[netip.AddrPort]uint16{}, former: map[uint16]netip.AddrPort{},
-		pairs: map[[2]netip.AddrPort]string{}, opened: map[opening]time.Time{}, steered: map[opening]time.Time{}, deferred: map[opening]time.Time{}, needAt: map[netip.AddrPort]time.Time{}, coldOK: map[netip.AddrPort]time.Time{}, holes: map[opening]time.Time{},
+		pairs: map[[2]netip.AddrPort]string{}, opened: map[opening]time.Time{}, hostOut: map[opening]netip.AddrPort{}, hostIn: map[opening]netip.AddrPort{}, steered: map[opening]time.Time{}, deferred: map[opening]time.Time{}, needAt: map[netip.AddrPort]time.Time{}, coldOK: map[netip.AddrPort]time.Time{}, holes: map[opening]time.Time{},
 		spares: map[netip.AddrPort]*endpoint{}, served: map[netip.AddrPort]time.Time{}, pool: map[netip.AddrPort][]*endpoint{},
 		d: newDiag()}
 	if cfg.Diag.Steer || cfg.Diag.Silence {
@@ -892,7 +900,14 @@ func (r *Relay) forward(dst *endpoint) {
 		// one of them pings the NAT service. Each real socket gets a relay port of its own, so the reply
 		// to a datagram goes back to the socket that sent it: a socket of a player already known (same
 		// IP) is given its port on its first datagram here.
+		raw := from
 		src := r.byReal[from]
+		if src == nil {
+			// the host answering through the public port its router uses for this relay port
+			if h, ok := r.hostIn[opening{from, dst.port}]; ok {
+				from, src = h, r.byReal[h]
+			}
+		}
 		known := src != nil
 		if !known {
 			for _, e := range r.byReal {
@@ -905,15 +920,29 @@ func (r *Relay) forward(dst *endpoint) {
 		closed := r.closed
 		real := dst.real // unset while dst is a spare port nobody has yet
 		r.mu.Unlock()
-		// a steered host socket pinging this port: its router now lets the port in
-		if n == 4 && r.Ping != nil && r.Ping(buf[:4], from, dst.port) {
+		// a steered host socket pinging this port: its router now lets the port in. A ping from a public
+		// port the relay doesn't know, from the IP of a host, is that host pinging through the port its
+		// router gives this relay port (see hostOut)
+		pf := from
+		if n == 4 && src == nil {
 			r.mu.Lock()
+			if h, ok := r.hostByIP(from.Addr(), dst, start); ok {
+				pf = h
+			}
+			r.mu.Unlock()
+		}
+		if n == 4 && r.Ping != nil && r.Ping(buf[:4], pf, dst.port) {
+			r.mu.Lock()
+			if pf != raw {
+				r.noteHostPort(pf, raw, dst.port)
+			}
+			from = pf
 			r.opened[opening{from, dst.port}] = start
 			if e := r.byReal[from]; e != nil {
 				e.noteping(start)
 			}
 			r.notePing(from, dst.port, start)
-			r.noteNATMap(from, dst.port)
+			r.noteNATMap(raw, dst.port)
 			r.pooled(dst, from, start)
 			r.mu.Unlock()
 			r.first(from, netip.AddrPortFrom(netip.IPv4Unspecified(), dst.port), "ping: its router lets this relay port in")
@@ -989,12 +1018,16 @@ func (r *Relay) forward(dst *endpoint) {
 		if dst.hosting(start) {
 			r.served[real] = start
 		}
+		to := real
 		if out == src.conn {
 			r.holes[opening{real, src.port}] = start
+			if p, ok := r.hostOut[opening{real, src.port}]; ok {
+				to = p
+			}
 		}
 		r.mu.Unlock()
 		r.connection(src, dst, from, real, way, fresh, quiet, before, start)
-		if _, err := out.WriteToUDPAddrPort(buf[:n], real); err != nil {
+		if _, err := out.WriteToUDPAddrPort(buf[:n], to); err != nil {
 			r.drop(dst, from, err.Error())
 			continue
 		}
@@ -1350,6 +1383,7 @@ func (r *Relay) free(e *endpoint, why string) {
 				delete(r.opened, k)
 			}
 		}
+		r.forgetHostPorts(netip.AddrPort{}, e.port)
 		r.Log.Infof("spare relay port %d of %s closed (%s)", e.port, e.spareFor, why)
 		return
 	}
@@ -1386,6 +1420,7 @@ func (r *Relay) free(e *endpoint, why string) {
 			delete(r.steered, k)
 		}
 	}
+	r.forgetHostPorts(e.real, e.port)
 	for k := range r.deferred {
 		if k.from == e.real || k.port == e.port {
 			delete(r.deferred, k)
@@ -1533,4 +1568,49 @@ func (r *Relay) Endpoints() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// hostByIP is the game address of the host at ip that a datagram to relay port dst is most likely from:
+// the host dst's player talks to, the host dst is kept open for, or else the one host at that IP. r.mu
+// is held.
+func (r *Relay) hostByIP(ip netip.Addr, dst *endpoint, now time.Time) (netip.AddrPort, bool) {
+	for _, a := range []netip.AddrPort{dst.toward, dst.spareFor} {
+		if a.IsValid() && a.Addr() == ip && r.byReal[a] != nil {
+			return a, true
+		}
+	}
+	var found netip.AddrPort
+	n := 0
+	for a, e := range r.byReal {
+		if a.Addr() == ip && e.hosting(now) {
+			found, n = a, n+1
+		}
+	}
+	return found, n == 1
+}
+
+// noteHostPort notes that host pinged relay port from public port pub (see hostOut). r.mu is held.
+func (r *Relay) noteHostPort(host, pub netip.AddrPort, port uint16) {
+	k := opening{host, port}
+	if old, ok := r.hostOut[k]; ok {
+		if old == pub {
+			return
+		}
+		delete(r.hostIn, opening{old, port})
+	}
+	r.hostOut[k] = pub
+	r.hostIn[opening{pub, port}] = host
+	r.Log.Infof("relay port %d reaches %s at %s: its router gives this relay port a public port of its own", port,
+		host, pub)
+}
+
+// forgetHostPorts drops what hostOut knows about host (all its ports) or about relay port port. r.mu is
+// held.
+func (r *Relay) forgetHostPorts(host netip.AddrPort, port uint16) {
+	for k, pub := range r.hostOut {
+		if (host.IsValid() && k.from == host) || k.port == port {
+			delete(r.hostOut, k)
+			delete(r.hostIn, opening{pub, k.port})
+		}
+	}
 }

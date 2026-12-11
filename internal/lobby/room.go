@@ -70,6 +70,10 @@ type room struct {
 	ready map[string]string
 	// left are the names of the players who left the room lately (the host announces them), and when
 	left map[string]time.Time
+	// dedicated: a dedicated server's room the lobby server keeps open itself (see Dedicated); it has no
+	// master connection and stays open when its players leave
+	dedicated bool
+	ded       *Dedicated // the dedicated server's entry, for a dedicated room
 }
 
 // list is the room's group data (`RoomInfo` struct) with the given group info and address.
@@ -87,8 +91,8 @@ func (r *room) list(groupInfo []byte, ip string) dl.Value {
 		r.gameTitle, // the game hides rooms of other titles
 		dl.B(groupInfo),
 		dl.S(strconv.Itoa(r.eventID)),
-		dl.S(strconv.Itoa(r.maxPlayers)),
-		dl.S(strconv.Itoa(r.nbPlayers)),
+		dl.S(strconv.Itoa(r.maxPlayers+r.hostSlot())),
+		dl.S(strconv.Itoa(r.nbPlayers+r.hostSlot())),
 		dl.S(strconv.Itoa(r.maxVisitors)),
 		dl.S(strconv.Itoa(r.nbVisitors)),
 		r.gameVersion,
@@ -96,4 +100,15 @@ func (r *room) list(groupInfo []byte, ip string) dl.Value {
 		dl.S(ip),
 		dl.S(""),
 	)
+}
+
+// hostSlot is the slot a dedicated room's server takes in the counts shown in the list, as a real
+// dedicated host counts itself: Pandora Tomorrow lists a room only if its player count isn't 0, and the
+// client's DLL takes the 1 off again for rooms with the dedicated marker. Joins are still limited to
+// maxPlayers real players.
+func (r *room) hostSlot() int {
+	if r.dedicated {
+		return 1
+	}
+	return 0
 }
