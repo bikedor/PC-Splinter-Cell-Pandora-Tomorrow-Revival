@@ -71,6 +71,26 @@ type relayAnswered interface {
 	HostAnswered(playerIP, hostIP string, since time.Time) (answered, known bool)
 }
 
+// relayDirect is a Relay that knows direct hosts, which are never relayed.
+type relayDirect interface {
+	IsDirect(ip string) bool
+}
+
+// directRoom reports whether a room's host is a direct host: its players reach it without the relay,
+// so the relay's view of their connections says nothing about them.
+func (l *Lobby) directRoom(r *room) bool {
+	rd, ok := l.Relay.(relayDirect)
+	if !ok {
+		return false
+	}
+	for _, m := range l.clients {
+		if m.username == r.master {
+			return rd.IsDirect(m.IP)
+		}
+	}
+	return false
+}
+
 // LeaveAfterJoin: a player who leaves a room this soon after joining it, before a match started, gets
 // a JOIN line saying whether the host ever answered it: PT gives up on a host that does not answer
 // after about 15 s, but testers also join and leave at once, so the time alone says nothing.
@@ -92,6 +112,11 @@ func (l *Lobby) connections(c *client) string {
 // connection for the new map never reached the host shows in the log next to the start.
 func (l *Lobby) logConnections(r *room, members []*client) {
 	if _, ok := l.Relay.(relayReport); !ok {
+		return
+	}
+	if l.directRoom(r) {
+		r.ready = nil
+		l.Log.Infof("match start in room %d: host %s is a direct host (no relay)", r.id, r.master)
 		return
 	}
 	rr, ready := l.Relay.(relayReady)
@@ -119,7 +144,7 @@ func (l *Lobby) logConnections(r *room, members []*client) {
 // start and now.
 func (l *Lobby) leaveCause(r *room, c *client) string {
 	rr, ok := l.Relay.(relayReady)
-	if !ok {
+	if !ok || l.directRoom(r) {
 		return ""
 	}
 	now, why := rr.Readiness(c.IP)
@@ -902,7 +927,7 @@ func (l *Lobby) leaveRoom(c *client) {
 func (l *Lobby) logEarlyLeave(r *room, c *client) {
 	ra, ok := l.Relay.(relayAnswered)
 	since := time.Since(c.joinedAt)
-	if !ok || r.dedicated || c.joinedAt.IsZero() || r.master == c.username || since >= LeaveAfterJoin || r.started.After(c.joinedAt) {
+	if !ok || r.dedicated || l.directRoom(r) || c.joinedAt.IsZero() || r.master == c.username || since >= LeaveAfterJoin || r.started.After(c.joinedAt) {
 		return
 	}
 	var host *client

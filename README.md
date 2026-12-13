@@ -156,6 +156,14 @@ The relay is on by default (`--relay=false` turns it off). The server rewrites t
 - **Hosting tip (optional):** forwarding UDP port 8888 to the host's PC on its router lets every relay connection in at once, instead of relying on the host's pings. Not needed, but it makes hosting more reliable on strict routers. Where a forward isn't possible (a VPN), the 5-second ping patch above does much the same.
 - **Restart the game after the server restarts.** The game keeps its old NAT connection, which the restarted server doesn't know, and creating a room fails with "NAT resolution failed".
 
+### Dedicated servers
+
+**Headless dedicated rooms** (off by default: `--dedicated-rooms` / `UBIGS_DEDICATED_ROOMS=1`). A headless PT server is listed as a permanent room from `dedicated.json` (`--dedicated-file` / `UBIGS_DEDICATED_FILE`, see `dedicated.example.json`): room id 100-999, name up to 32 characters, master up to 15. The server asks it for its status (`PTSTATUS` on its probe port, every 10 s) and lists the map, mode, player count and joinable state it reports; it is delisted after 3 unanswered probes and listed again when it answers. Players connect straight to its game port: dedicated rooms never use the relay. A bad file or entry is logged and skipped, never fatal.
+
+**Direct hosts** (`--direct-hosts` / `UBIGS_DIRECT_HOSTS`, comma-separated IPs, empty by default). Rooms hosted from a listed IP skip the relay: players are given the host's own address and game port, and the host sees the players' own addresses. Use it for a trusted machine with a public address, such as a windowed in-game "Dedicated server" room on the VPS; every other room stays relayed, and no player sees another player's IP. A game on the server's own machine (connecting as `127.0.0.1` or a local address) counts as the `--host` address when that is listed, and is always shown at that address. The startup log shows `direct hosts (never relayed): ...`, and match starts in such a room log `host ... is a direct host (no relay)`. The game port (UDP 8888) must be open on that machine's firewalls.
+
+To check a room's game traffic really is direct, capture UDP 8888 on the host with `pktmon` during a match: players' home IPs on the other side means direct; `127.0.0.1` or the server's IP on ports 9000-9999 means relayed.
+
 ### Reading the log
 
 Each connection through the relay logs `connection A -> B starts (...)`, then `answered after ...` when the other side replies. A `has had no answer for Ns` warning means the host isn't getting or answering it. These diagnostic lines (all log only, on by default) sum things up:
@@ -176,6 +184,14 @@ To summarise a log (needs Python): `py tools\ptlog.py logs\<date>_<time>-full.lo
 
 ---
 
+## Accounts
+
+An unknown name is a new account on its first login (or with the game's "Create Ubi.com Account"); an existing name only logs in with its own password. Passwords are stored salted and hashed, never as plain text. Players change their own password with the game's "Modify Ubi.com Password" (log: `<name> changed their password`).
+
+**Resetting a forgotten password.** The old password can't be looked up, only replaced. Run `Reset player password.bat` in the server's folder (or `ubi-gs-pt.exe reset-password [name]`, `--db` for another database): it asks for the username, shows when the account was created and last reached the lobby, asks for the new password twice (hidden) and confirms before writing. It backs the database up first (`ubigs.db.bak-<date-time>`), notes the reset in `password-resets.log` (who and when, never the password), and changes nothing else about the account. It never creates an account, and it is safe while the server runs.
+
+---
+
 ## Running tests
 
 ```bat
@@ -189,6 +205,7 @@ The test suite covers the room info and player info parsers, the lobby relay log
 ## Utility tools
 
 - **`tools/ptlog.py`** — summarises a `-full.log`: connections, join collisions, steering, silences, failed joins and match starts, with problems flagged `!!`.
+- **`Reset player password.bat`** — sets a new password for a player who forgot theirs (see [Accounts](#accounts)).
 - **`tools/cdkey_ping`** — standalone UDP CD key tester. Uses `blowfish.py`, `data.py` and `utils.py` from the original [ubi-gs](https://github.com/michal-kapala/ubi-gs).
 
 ---

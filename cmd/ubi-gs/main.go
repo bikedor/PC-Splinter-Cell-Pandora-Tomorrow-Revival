@@ -156,6 +156,7 @@ func parse(args []string, stderr io.Writer) (*options, error) {
 	fs.BoolVar(&c.Relay, "relay", eb("UBIGS_RELAY", true), "relay the players' game traffic so they never see each other's address [UBIGS_RELAY]")
 	relayPorts := fs.String("relay-ports", env("UBIGS_RELAY_PORTS", fmt.Sprintf("%d-%d", relay.DefaultPortMin, relay.DefaultPortMax)), "UDP ports for relayed players [UBIGS_RELAY_PORTS]")
 	fs.Float64Var(&c.RelayPacketsPerS, "relay-max-packets", ef("UBIGS_RELAY_MAX_PACKETS", relay.DefaultPacketsPerSecond), "datagrams per second the relay forwards to one player [UBIGS_RELAY_MAX_PACKETS]")
+	fs.StringVar(&c.RelayDirect, "direct-hosts", env("UBIGS_DIRECT_HOSTS", ""), "host IPs never relayed, such as a dedicated server's (comma separated); players reach their rooms directly at the game port. A game on this machine counts as the --host address when that is listed [UBIGS_DIRECT_HOSTS]")
 	fs.IntVar(&c.RelaySparePool, "relay-spare-pool", ei("UBIGS_RELAY_SPARE_POOL", 0), "spare relay ports per host kept open between its pings, so players reconnecting together each find one (experimental); 0: off [UBIGS_RELAY_SPARE_POOL]")
 	fs.BoolVar(&c.RelayDiag.Conn, "relay-conn-log", eb("UBIGS_RELAY_CONN_LOG", true), "log one CONN line per relayed connection (how its port was chosen, every move, the outcome) and JOIN COLLISION lines; log only [UBIGS_RELAY_CONN_LOG]")
 	fs.BoolVar(&c.RelayDiag.Steer, "relay-steer-log", eb("UBIGS_RELAY_STEER_LOG", true), "log PORT_IDs a host did not follow, and a summary every 10 minutes; log only [UBIGS_RELAY_STEER_LOG]")
@@ -248,6 +249,9 @@ func openLogFiles(dir string, log *logx.Logger) []*os.File {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "reset-password" {
+		return resetPassword(args[1:], os.Stdin, stdout, consoleEchoOff)
+	}
 	o, err := parse(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0

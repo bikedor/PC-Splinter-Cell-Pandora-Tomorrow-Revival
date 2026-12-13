@@ -54,6 +54,8 @@ type Config struct {
 	SparePool int
 	// Diag switches the log-only diagnostics on (see diag.go)
 	Diag Diag
+	// Direct lists host IPs that are never relayed (see direct.go); empty: none
+	Direct []string
 }
 
 // Relay is the running relay.
@@ -70,6 +72,10 @@ type Relay struct {
 	Ping func(data []byte, from netip.AddrPort, port uint16) bool
 
 	hostIP netip.Addr // resolved Host, if set
+	// direct hosts and, when the advertised address is one, this machine's addresses (see direct.go);
+	// set in New, read only after
+	direct map[netip.Addr]bool
+	local  map[netip.Addr]bool
 
 	mu      sync.Mutex
 	byReal  map[netip.AddrPort]*endpoint
@@ -255,6 +261,7 @@ func New(cfg Config, log *logx.Logger) (*Relay, error) {
 			}
 		}
 	}
+	r.parseDirect(cfg.Direct)
 	return r, nil
 }
 
@@ -314,6 +321,10 @@ func (r *Relay) Observed(real netip.AddrPort) (netip.AddrPort, bool) {
 	e.seen = time.Now()
 	e.noteping(e.seen)
 	r.notePing(real, 0, e.seen)
+	if r.isDirect(real.Addr()) {
+		// a direct host advertises its own game port
+		return netip.AddrPortFrom(r.publicOf(real.Addr()), real.Port()), true
+	}
 	return netip.AddrPortFrom(r.hostFor(real.Addr()), e.port), true
 }
 
@@ -805,6 +816,10 @@ func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) 
 	player = player.Unmap()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.isDirect(player) && hint.Addr().Unmap() == r.publicOf(player) && player != r.publicOf(player) {
+		// a game on this machine names its sockets at the advertised address
+		hint = netip.AddrPortFrom(player, hint.Port())
+	}
 	var best *endpoint
 	if e := r.byPort[hint.Port()]; e != nil && hint.Port() != 0 && e.real.Addr() == player {
 		best = e
@@ -831,6 +846,14 @@ func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) 
 	}
 	if best == nil {
 		return netip.AddrPort{}, false
+	}
+	switch {
+	case r.isDirect(player):
+		// a direct host is reached at its own address
+		return netip.AddrPortFrom(r.publicOf(player), best.real.Port()), true
+	case r.isDirect(viewer):
+		// a direct host reaches players at theirs (it answers where their datagrams come from)
+		return best.real, true
 	}
 	return netip.AddrPortFrom(r.hostFor(viewer.Unmap()), best.port), true
 }
@@ -1098,7 +1121,7 @@ func (r *Relay) linkFor(from netip.AddrPort, src, dst *endpoint, now time.Time) 
 // relay port. r.mu is held.
 func (r *Relay) steer(host netip.AddrPort, port uint16, now time.Time) {
 	k := opening{host, port}
-	if r.Steer == nil || now.Sub(r.steered[k]) < SteerEvery {
+	if r.Steer == nil || now.Sub(r.steered[k]) < SteerEvery || r.isDirect(host.Addr()) {
 		return
 	}
 	r.steered[k] = now
@@ -1140,6 +1163,9 @@ func (r *Relay) NextPing(host netip.AddrPort, natAge time.Duration) uint16 {
 
 // nextPing is NextPing, with r.mu held.
 func (r *Relay) nextPing(host netip.AddrPort, now time.Time) uint16 {
+	if r.isDirect(host.Addr()) {
+		return 0 // nobody reaches a direct host through a relay port
+	}
 	t, ok := r.served[host]
 	if l := r.links[host]; l != nil && (!ok || l.seen.After(t)) {
 		t, ok = l.seen, true

@@ -58,9 +58,11 @@ type Config struct {
 	RelayIdle        time.Duration
 	RelayPacketsPerS float64
 	RelaySparePool   int
-	RelayDiag        relay.Diag
-	NATPingEcho      bool
-	RelayBytesPerS   float64
+	// RelayDirect lists host IPs that are never relayed (comma separated)
+	RelayDirect    string
+	RelayDiag      relay.Diag
+	NATPingEcho    bool
+	RelayBytesPerS float64
 
 	// ServerID overrides the identity kept in the database (UBIGS_SERVER_ID).
 	ServerID string
@@ -226,7 +228,7 @@ func Start(ctx context.Context, cfg Config, log *logx.Logger) (_ *Server, err er
 
 	if cfg.Relay {
 		r, rerr := relay.New(relay.Config{Bind: cfg.Bind, Host: cfg.Host, PortMin: cfg.RelayMin, PortMax: cfg.RelayMax,
-			MaxPerIP: cfg.MaxPerIP, Idle: cfg.RelayIdle, PacketsPerSecond: cfg.RelayPacketsPerS, SparePool: cfg.RelaySparePool,
+			MaxPerIP: cfg.MaxPerIP, Idle: cfg.RelayIdle, PacketsPerSecond: cfg.RelayPacketsPerS, SparePool: cfg.RelaySparePool, Direct: []string{cfg.RelayDirect},
 			BytesPerSecond: cfg.RelayBytesPerS, Diag: cfg.RelayDiag}, log.With("relay"))
 		if rerr != nil {
 			return nil, rerr
