@@ -310,6 +310,8 @@ type dedicatedState struct {
 	listed  bool
 	liveMap string // the map the game last reported
 	inMatch bool   // the game last reported a match (state=I) rather than its lobby (state=J)
+	// travelling: the last answer was from between maps (see DedicatedStatus.travelling)
+	travelling bool
 }
 
 // dedicatedMap puts the map the game reports in the room's info when it changed, and tells the lobby.
@@ -350,6 +352,13 @@ func (l *Lobby) dedicatedMap(s *dedicatedState) {
 type DedicatedStatus struct {
 	Map, Mode, State, Name string
 	Players, Max           int
+}
+
+// travelling reports whether the game answered while between maps: state=T (it then repeats its last
+// good map and mode), or mode=Unknown (its game objects for the next level don't exist yet, and the map
+// it reports is its fallback, Mount Hospital). Such an answer shows the server is alive, nothing more.
+func (st DedicatedStatus) travelling() bool {
+	return st.State == "T" || strings.EqualFold(st.Mode, "Unknown")
 }
 
 // ParseDedicatedStatus reads "PTDED 1 map=MHO05 mode=Extraction players=0/4 state=J name=Dedicated
@@ -488,8 +497,26 @@ func (l *Lobby) dedicatedAnswered(s *dedicatedState, st DedicatedStatus, answere
 	} else {
 		l.Log.Debugf("dedicated room %d: probe %s: no answer (%d in a row)", s.ID, a, s.misses+1)
 	}
+	if answered && st.travelling() {
+		// alive, but between maps: the map in this reply is the game's fallback (Mount Hospital) and its
+		// state and count mean nothing, so the listing stays as it was
+		s.misses = 0
+		if !s.travelling {
+			s.travelling = true
+			l.Log.Debugf("dedicated room %d: between maps (mode %s, state %s): listing kept", s.ID, st.Mode, st.State)
+		}
+		if !s.listed {
+			if err := l.openDedicated(&s.Dedicated, s.liveMap, s.inMatch); err != nil {
+				l.Log.Warnf("dedicated room %d: %s answers, but the room can't open: %v", s.ID, a, err)
+				return
+			}
+			s.listed = true
+		}
+		return
+	}
 	if answered {
 		s.misses = 0
+		s.travelling = false
 		if st.Map != "" {
 			s.liveMap = st.Map
 		}

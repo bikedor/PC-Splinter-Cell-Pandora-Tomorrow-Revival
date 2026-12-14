@@ -57,3 +57,4 @@ func (l *Lobby) RoomJoinable(id int) int {
 	}
 	return -1
 }
+func Travelling(st DedicatedStatus) bool { return st.travelling() }
