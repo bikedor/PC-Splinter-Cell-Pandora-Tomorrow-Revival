@@ -58,3 +58,24 @@ func (l *Lobby) RoomJoinable(id int) int {
 	return -1
 }
 func Travelling(st DedicatedStatus) bool { return st.travelling() }
+
+// RoomGameType is room id's game mode as the server list shows it: room info offset 4 (1 Extraction,
+// 2 Sabotage, 3 Neutralization), or -1.
+func (l *Lobby) RoomGameType(id int) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r := l.findRoom(id); r != nil && r.ptInfo != nil {
+		return int(r.ptInfo.GameType())
+	}
+	return -1
+}
+
+// RoomMapName is room id's map name as the server list shows it, or "".
+func (l *Lobby) RoomMapName(id int) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r := l.findRoom(id); r != nil && r.ptInfo != nil {
+		return r.ptInfo.MapName()
+	}
+	return ""
+}

@@ -281,6 +281,33 @@ func natReply(req *gsm.Message, subtype string, ip uint32, port int) ([]byte, er
 	return m.Encode()
 }
 
+// owners is a Relay that records whose socket an address is (see the relay's owners.go).
+type owners interface {
+	SetOwner(real netip.AddrPort, name string)
+}
+
+// natUser is the login name a game's address request carries (['2', name, game, version]), or "".
+func natUser(req *gsm.Message) string {
+	if req == nil {
+		return ""
+	}
+	args, ok := req.Data.List(1)
+	if !ok {
+		return ""
+	}
+	name, _ := args.Str(1)
+	return name
+}
+
+// own tells the relay that the socket at real belongs to the game of client c. s.mu is held.
+func (s *Server) own(c *Client, real netip.AddrPort) {
+	if o, ok := s.Relay.(owners); ok && c != nil {
+		if name := natUser(c.natReq); name != "" {
+			o.SetOwner(real, name)
+		}
+	}
+}
+
 // HandlePacket handles a datagram and returns what to send.
 func (s *Server) HandlePacket(data []byte, from netip.AddrPort, now time.Time) ([]Packet, error) {
 	s.mu.Lock()
@@ -344,6 +371,7 @@ func (s *Server) handlePing(data []byte, from netip.AddrPort, now time.Time) ([]
 			s.Log.Warnf("no relay port for %s", from)
 			return nil, nil
 		}
+		s.own(c, from)
 		told = a
 	}
 	natAge := now.Sub(c.pingedHere)
@@ -399,6 +427,7 @@ func (s *Server) extraPing(c *Client, r *sockReq, data []byte, from netip.AddrPo
 			s.Log.Warnf("no relay port for %s", from)
 			return nil, nil
 		}
+		s.own(c, from)
 		told = a
 	}
 	r.public = from

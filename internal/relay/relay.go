@@ -100,24 +100,29 @@ type Relay struct {
 	// port and was dropped, and DORIAN_D lost the game at each map load.
 	hostOut  map[opening]netip.AddrPort
 	hostIn   map[opening]netip.AddrPort
-	steered  map[opening]time.Time          // last steer of a host socket to a relay port
-	deferred map[opening]time.Time          // last log line of a steer left for later (see steerFor)
-	needAt   map[netip.AddrPort]time.Time   // by host socket: when a player last had to get in (see needy)
-	coldOK   map[netip.AddrPort]time.Time   // by host socket: when it last answered a port it never pinged
-	holes    map[opening]time.Time          // a relay port players reach a host socket from: last use
-	spares   map[netip.AddrPort]*endpoint   // by host socket: a port its pings keep open for its next connection
-	pool     map[netip.AddrPort][]*endpoint // by host socket: pinged spares kept open by the relay's keepalives
-	served   map[netip.AddrPort]time.Time   // by host socket: last datagram a joiner sent it
-	wg       sync.WaitGroup
-	totals   Stats
-	d        diagState
+	steered  map[opening]time.Time        // last steer of a host socket to a relay port
+	deferred map[opening]time.Time        // last log line of a steer left for later (see steerFor)
+	needAt   map[netip.AddrPort]time.Time // by host socket: when a player last had to get in (see needy)
+	coldOK   map[netip.AddrPort]time.Time // by host socket: when it last answered a port it never pinged
+	// by host socket: when an answer on a port it never pinged was not taken as a port forward,
+	// because another player shares its address (see answered)
+	coldShared map[netip.AddrPort]time.Time
+	holes      map[opening]time.Time          // a relay port players reach a host socket from: last use
+	spares     map[netip.AddrPort]*endpoint   // by host socket: a port its pings keep open for its next connection
+	pool       map[netip.AddrPort][]*endpoint // by host socket: pinged spares kept open by the relay's keepalives
+	served     map[netip.AddrPort]time.Time   // by host socket: last datagram a joiner sent it
+	wg         sync.WaitGroup
+	totals     Stats
+	d          diagState
 }
 
 type endpoint struct {
 	real netip.AddrPort
 	port uint16
-	conn *net.UDPConn
-	seen time.Time // last ping or traffic
+	// owner is the player the socket belongs to, lower case, when known (see owners.go)
+	owner string
+	conn  *net.UDPConn
+	seen  time.Time // last ping or traffic
 	// active is the socket's last game traffic either way (not its NAT pings): how long a socket was quiet
 	// before it sends again is measured from it. With the 5-second ping patch every socket of every player
 	// pings the NAT service every 5 s, so measured from seen no socket was ever quiet and no new connection
@@ -231,7 +236,7 @@ func New(cfg Config, log *logx.Logger) (*Relay, error) {
 	r := &Relay{cfg: cfg, Log: log, byReal: map[netip.AddrPort]*endpoint{}, byPort: map[uint16]*endpoint{},
 		next: cfg.PortMin, routes: map[netip.Addr]netip.Addr{}, allowed: map[[2]netip.Addr]time.Time{}, warned: map[string]time.Time{},
 		links: map[netip.AddrPort]*link{}, last: map[netip.AddrPort]uint16{}, former: map[uint16]netip.AddrPort{},
-		pairs: map[[2]netip.AddrPort]string{}, opened: map[opening]time.Time{}, hostOut: map[opening]netip.AddrPort{}, hostIn: map[opening]netip.AddrPort{}, steered: map[opening]time.Time{}, deferred: map[opening]time.Time{}, needAt: map[netip.AddrPort]time.Time{}, coldOK: map[netip.AddrPort]time.Time{}, holes: map[opening]time.Time{},
+		pairs: map[[2]netip.AddrPort]string{}, opened: map[opening]time.Time{}, hostOut: map[opening]netip.AddrPort{}, hostIn: map[opening]netip.AddrPort{}, steered: map[opening]time.Time{}, deferred: map[opening]time.Time{}, needAt: map[netip.AddrPort]time.Time{}, coldOK: map[netip.AddrPort]time.Time{}, coldShared: map[netip.AddrPort]time.Time{}, holes: map[opening]time.Time{},
 		spares: map[netip.AddrPort]*endpoint{}, served: map[netip.AddrPort]time.Time{}, pool: map[netip.AddrPort][]*endpoint{},
 		d: newDiag()}
 	if cfg.Diag.Steer || cfg.Diag.Silence {
@@ -504,7 +509,7 @@ func (r *Relay) rescue(src, dst *endpoint, host netip.AddrPort, now time.Time) (
 	// holding a connection only loses them while the host loads the map (2026-12-07 05:35, DORIAN_D
 	// forwarded: linebacker's Revenge-round connection was held on 9024 for a ping 27 s away and
 	// he got "the game session is no longer available")
-	if t, ok := r.coldOK[host]; ok && now.Sub(t) < ColdOKFor {
+	if t, ok := r.coldOK[host]; ok && now.Sub(t) < ColdOKFor && !r.sharedIP(host.Addr()) {
 		if src.held {
 			src.held = false
 			r.step(src, now, "the host lets unpinged ports in, goes ahead on %d", src.port)
@@ -805,6 +810,11 @@ func (r *Relay) takeSpare(host, from netip.AddrPort, now time.Time) *endpoint {
 // PeerAddr is the lobby's hook: the relay address standing for the player at playerIP, as the player
 // at viewerIP reaches it. A hint naming one of the player's relay ports picks it.
 func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) (netip.AddrPort, bool) {
+	return r.peerAddr("", playerIP, hint, viewerIP)
+}
+
+// peerAddr is PeerAddr, for the player name when name is set (see PeerAddrFor).
+func (r *Relay) peerAddr(name, playerIP string, hint netip.AddrPort, viewerIP string) (netip.AddrPort, bool) {
 	player, err := netip.ParseAddr(playerIP)
 	if err != nil {
 		return netip.AddrPort{}, false
@@ -816,19 +826,20 @@ func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) 
 	player = player.Unmap()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	name = r.forName(name, player)
 	if r.isDirect(player) && hint.Addr().Unmap() == r.publicOf(player) && player != r.publicOf(player) {
 		// a game on this machine names its sockets at the advertised address
 		hint = netip.AddrPortFrom(player, hint.Port())
 	}
 	var best *endpoint
-	if e := r.byPort[hint.Port()]; e != nil && hint.Port() != 0 && e.real.Addr() == player {
+	if e := r.byPort[hint.Port()]; hint.Port() != 0 && mine(e, player, name) {
 		best = e
-	} else if e := r.byReal[netip.AddrPortFrom(hint.Addr().Unmap(), hint.Port())]; e != nil && e.real.Addr() == player {
+	} else if e := r.byReal[netip.AddrPortFrom(hint.Addr().Unmap(), hint.Port())]; mine(e, player, name) {
 		best = e
-	} else if f, ok := r.former[hint.Port()]; ok && hint.Port() != 0 && f.Addr() == player && r.byReal[f] != nil {
+	} else if f, ok := r.former[hint.Port()]; ok && hint.Port() != 0 && f.Addr() == player && mine(r.byReal[f], player, name) {
 		// a relay port the player was told before it was freed: the same socket's port now
 		best = r.byReal[f]
-	} else if r.ownSocket(player, hint) {
+	} else if r.ownSocket(player, hint) && name == "" {
 		// a socket the player's own data names at the player's own address (a LAN player, or one not
 		// behind NAT): its port now, so peers get the right address before any datagram or ping
 		if e, err := r.allocate(netip.AddrPortFrom(player, hint.Port())); err == nil {
@@ -838,11 +849,7 @@ func (r *Relay) PeerAddr(playerIP string, hint netip.AddrPort, viewerIP string) 
 		}
 	}
 	if best == nil {
-		for _, e := range r.byReal {
-			if e.real.Addr() == player && (best == nil || e.seen.After(best.seen)) {
-				best = e
-			}
-		}
+		best = r.latest(player, name)
 	}
 	if best == nil {
 		return netip.AddrPort{}, false
@@ -999,6 +1006,7 @@ func (r *Relay) forward(dst *endpoint) {
 				if src = r.takeSpare(real, from, start); src == nil {
 					src, err = r.allocate(from)
 				}
+				r.adopt(src)
 			}
 			r.mu.Unlock()
 			if src == nil {
@@ -1274,7 +1282,19 @@ func (r *Relay) answered(e *endpoint, from netip.AddrPort, now, before time.Time
 	// unpinged ports in. Strict hosts never did in any log (DOR-TEST, Wickedness); DORIAN_D with UDP
 	// 8888 forwarded answers Revenge reconnects 10-11 s in, on whatever port they come from
 	if e.way == "from its relay port" && !e.held {
-		if before.IsZero() || now.Sub(before) > ColdHoleGone {
+		if (before.IsZero() || now.Sub(before) > ColdHoleGone) && r.sharedIP(from.Addr()) {
+			// two players at one address: the answer may be the other PC's game (a router port forward
+			// to it), which then gets every datagram meant for this host on a port the host never used
+			// (2026-12-18 17:13: UDP 8888 forwarded to DORIAN_D's PC while DOR-TEST hosted at the same
+			// address; DORIAN_D's next connection after a round never reached DOR-TEST). Not taken as
+			// the host's port forward: its joiners keep waiting for its own pings.
+			if t, ok := r.coldShared[from]; !ok || now.Sub(t) >= ColdOKFor {
+				r.coldShared[from] = now
+				r.Log.Infof("%s answered relay port %d, which it never pinged, but another player shares its "+
+					"address: the answer may be the other PC's (a router port forward to it), so its joiners "+
+					"still wait for its own pings", from, e.port)
+			}
+		} else if before.IsZero() || now.Sub(before) > ColdHoleGone {
 			if t, ok := r.coldOK[from]; !ok || now.Sub(t) >= ColdOKFor {
 				r.Log.Infof("%s answered relay port %d, which it never pinged: its router lets relay ports "+
 					"in without a ping (a port forward), so its joiners are not held for its pings", from, e.port)
@@ -1287,7 +1307,14 @@ func (r *Relay) answered(e *endpoint, from netip.AddrPort, now, before time.Time
 }
 
 // Describe lists the relay ports of the sockets at ip, for the lobby's log.
-func (r *Relay) Describe(ip string) string {
+func (r *Relay) Describe(ip string) string { return r.describeSockets("", ip) }
+
+// DescribeFor is Describe for the player name's sockets at ip (see owners.go).
+func (r *Relay) DescribeFor(name, ip string) string {
+	return r.describeSockets(strings.ToLower(name), ip)
+}
+
+func (r *Relay) describeSockets(name, ip string) string {
 	a, err := netip.ParseAddr(ip)
 	if err != nil {
 		return "unknown address"
@@ -1296,9 +1323,10 @@ func (r *Relay) Describe(ip string) string {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	name = r.forName(name, a)
 	var parts []string
 	for real, e := range r.byReal {
-		if real.Addr() != a {
+		if !mine(e, a, name) {
 			continue
 		}
 		p := fmt.Sprintf("port %d for :%d (last datagram %v ago", e.port, real.Port(), now.Sub(e.seen).Round(time.Second))
@@ -1454,6 +1482,7 @@ func (r *Relay) free(e *endpoint, why string) {
 	}
 	delete(r.needAt, e.real)
 	delete(r.coldOK, e.real)
+	delete(r.coldShared, e.real)
 	for k := range r.holes {
 		if k.from == e.real || k.port == e.port {
 			delete(r.holes, k)

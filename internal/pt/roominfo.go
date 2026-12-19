@@ -93,6 +93,14 @@ func DeserializeRoomInfo(buf []byte) (*RoomInfo, error) {
 	return r, nil
 }
 
+// GameType is the room's game mode (offset 4, LE): 1 Extraction, 2 Sabotage, 3 Neutralization. The game
+// writes its MatchInfo game mode here (host struct +0x610, map id +0x62C, map name +0x64C) and the server
+// list's Game Mode column reads it.
+func (r *RoomInfo) GameType() uint32 { return binary.LittleEndian.Uint32(r.raw[4:8]) }
+
+// SetGameType sets the room's game mode (offset 4).
+func (r *RoomInfo) SetGameType(v uint32) { binary.LittleEndian.PutUint32(r.raw[4:8], v) }
+
 // Serialize is the blob with the current addresses; everything else is as it was read.
 func (r *RoomInfo) Serialize() []byte {
 	out := r.raw

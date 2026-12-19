@@ -95,16 +95,18 @@ type flow struct {
 
 // diagState is kept on the Relay; every field is guarded by r.mu.
 type diagState struct {
-	names  map[netip.Addr]string
-	recent map[netip.AddrPort][]*attempt // by host: attempts started within CollisionWindow
-	steers map[netip.AddrPort]*steerStats
-	nmaps  map[netip.Addr]*natmap
-	flows  map[[2]netip.AddrPort]*flow
+	names map[netip.Addr]string
+	// display is the lobby's name for each socket owner (lower case, see owners.go)
+	display map[string]string
+	recent  map[netip.AddrPort][]*attempt // by host: attempts started within CollisionWindow
+	steers  map[netip.AddrPort]*steerStats
+	nmaps   map[string]*natmap // by owner, or by IP while the owner is unknown
+	flows   map[[2]netip.AddrPort]*flow
 }
 
 func newDiag() diagState {
-	return diagState{names: map[netip.Addr]string{}, recent: map[netip.AddrPort][]*attempt{},
-		steers: map[netip.AddrPort]*steerStats{}, nmaps: map[netip.Addr]*natmap{}, flows: map[[2]netip.AddrPort]*flow{}}
+	return diagState{names: map[netip.Addr]string{}, display: map[string]string{}, recent: map[netip.AddrPort][]*attempt{},
+		steers: map[netip.AddrPort]*steerStats{}, nmaps: map[string]*natmap{}, flows: map[[2]netip.AddrPort]*flow{}}
 }
 
 // SetName tells the relay the player name at ip, for its diagnostics (the lobby's hook).
@@ -115,11 +117,15 @@ func (r *Relay) SetName(ip, name string) {
 	}
 	r.mu.Lock()
 	r.d.names[a.Unmap()] = name
+	r.d.display[strings.ToLower(name)] = name
 	r.mu.Unlock()
 }
 
 // who names the player at a socket. r.mu is held.
 func (r *Relay) who(a netip.AddrPort) string {
+	if n := r.ownerName(a); n != "" {
+		return n
+	}
 	if n, ok := r.d.names[a.Addr()]; ok {
 		return n
 	}
@@ -326,10 +332,16 @@ func (r *Relay) noteNATMap(from netip.AddrPort, port uint16) {
 		return
 	}
 	ip := from.Addr()
-	m := r.d.nmaps[ip]
+	key := ip.String()
+	if h, ok := r.hostIn[opening{from, port}]; ok && r.byReal[h] != nil && r.byReal[h].owner != "" {
+		key = "@" + r.byReal[h].owner
+	} else if e := r.byReal[from]; e != nil && e.owner != "" {
+		key = "@" + e.owner
+	}
+	m := r.d.nmaps[key]
 	if m == nil {
 		m = &natmap{ports: map[uint16]uint16{}}
-		r.d.nmaps[ip] = m
+		r.d.nmaps[key] = m
 	}
 	if prev, ok := m.ports[port]; ok && prev != from.Port() {
 		r.Log.Infof("NATMAP: %s %s pings relay port %d from public port %d now (was %d)", r.who(from), ip, port,
@@ -440,7 +452,14 @@ func (r *Relay) diagLoop() {
 // Readiness is a player's state at a match start, for the lobby's log: "NOT READY" when one of its
 // sockets has a connection unanswered or waiting for the host's ping, "LATE" when one was answered
 // only within the last 10 s after waiting 3 s or more, "READY" otherwise; with the reason.
-func (r *Relay) Readiness(ip string) (string, string) {
+func (r *Relay) Readiness(ip string) (string, string) { return r.readiness("", ip) }
+
+// ReadinessFor is Readiness for the player name's sockets at ip (see owners.go).
+func (r *Relay) ReadinessFor(name, ip string) (string, string) {
+	return r.readiness(strings.ToLower(name), ip)
+}
+
+func (r *Relay) readiness(name, ip string) (string, string) {
 	a, err := netip.ParseAddr(ip)
 	if err != nil {
 		return "READY", ""
@@ -449,9 +468,10 @@ func (r *Relay) Readiness(ip string) (string, string) {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	name = r.forName(name, a)
 	verdict, why := "READY", ""
 	for real, e := range r.byReal {
-		if real.Addr() != a {
+		if !mine(e, a, name) {
 			continue
 		}
 		if (e.held || !e.began.IsZero()) && r.spare(real, e.toward) {
@@ -504,6 +524,15 @@ func (r *Relay) spare(player, host netip.AddrPort) bool {
 // at hostIP sent anything to any of the player's sockets since the join. known is false when the relay
 // cannot tell (the flow log is off, or an address does not parse).
 func (r *Relay) HostAnswered(playerIP, hostIP string, since time.Time) (answered, known bool) {
+	return r.hostAnswered("", playerIP, hostIP, since)
+}
+
+// HostAnsweredFor is HostAnswered for the player name's sockets at playerIP (see owners.go).
+func (r *Relay) HostAnsweredFor(name, playerIP, hostIP string, since time.Time) (answered, known bool) {
+	return r.hostAnswered(strings.ToLower(name), playerIP, hostIP, since)
+}
+
+func (r *Relay) hostAnswered(name, playerIP, hostIP string, since time.Time) (answered, known bool) {
 	p, err1 := netip.ParseAddr(playerIP)
 	h, err2 := netip.ParseAddr(hostIP)
 	if err1 != nil || err2 != nil {
@@ -512,8 +541,9 @@ func (r *Relay) HostAnswered(playerIP, hostIP string, since time.Time) (answered
 	p, h = p.Unmap(), h.Unmap()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for real, e := range r.byReal {
-		if real.Addr() == p && e.toward.Addr() == h && e.answeredAt.After(since) {
+	name = r.forName(name, p)
+	for _, e := range r.byReal {
+		if mine(e, p, name) && e.toward.Addr() == h && e.answeredAt.After(since) {
 			return true, true
 		}
 	}
@@ -521,7 +551,7 @@ func (r *Relay) HostAnswered(playerIP, hostIP string, since time.Time) (answered
 		return false, false
 	}
 	for k, f := range r.d.flows {
-		if k[0].Addr() == h && k[1].Addr() == p && f.last.After(since) {
+		if k[0].Addr() == h && k[1].Addr() == p && f.last.After(since) && (name == "" || mine(r.byReal[k[1]], p, name)) {
 			return true, true
 		}
 	}

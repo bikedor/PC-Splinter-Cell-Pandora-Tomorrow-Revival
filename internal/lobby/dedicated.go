@@ -83,9 +83,9 @@ const (
 	DedicatedQuery      = "PTSTATUS" // to the headless game's status port (pt_controller.ini StatusPort)
 	DedicatedAnswer     = "PTDED 1 " // its reply: PTDED 1 map=… mode=… players=n/max state=J|I name=…
 	DedicatedStatusPort = 8889
-	DedicatedEvery      = 10 * time.Second
-	DedicatedTimeout    = 3 * time.Second
-	DedicatedMisses     = 3 // missed answers in a row before the room is delisted
+	DedicatedEvery      = 2 * time.Second // map, mode and state reach the server list within ~2 s
+	DedicatedTimeout    = 1500 * time.Millisecond
+	DedicatedMisses     = 15 // missed answers in a row before the room is delisted (15 x 2 s = 30 s, as before)
 	// Dedicated room ids sit below the player rooms (FirstRoomID on) and well above the lobbies
 	// (router.Lobbies, 1-3): a room id that is a lobby id would answer that lobby's GROUP_INFO_GET.
 	minDedicatedID    = 100
@@ -250,6 +250,34 @@ var ptMapNames = map[string]string{
 	"SKY08": "Vertigo Plaza",
 	"SQU01": "The Squat",
 	"WAR06": "Warehouse",
+	"GAR09": "Station",   // PS2 Chaos Theory port (December 18 pack)
+	"ORP14": "Orphanage", // PS2 Chaos Theory port (December 18 pack)
+}
+
+// dedicatedMode is the room info game mode for a status line's mode (0: unknown, keep what is listed).
+func dedicatedMode(s string) uint32 {
+	switch strings.ToLower(s) {
+	case "extraction":
+		return 1
+	case "sabotage":
+		return 2
+	case "neutralization":
+		return 3
+	}
+	return 0
+}
+
+// dedicatedModeName is the mode's name for the log.
+func dedicatedModeName(m uint32) string {
+	switch m {
+	case 1:
+		return "Extraction"
+	case 2:
+		return "Sabotage"
+	case 3:
+		return "Neutralization"
+	}
+	return fmt.Sprintf("mode %d", m)
 }
 
 // probeAddr is where the status port is asked.
@@ -306,12 +334,16 @@ func (d *Dedicated) blobLive(mapID, mapName string, inMatch bool) (*pt.RoomInfo,
 // dedicatedState is a dedicated server being watched.
 type dedicatedState struct {
 	Dedicated
-	misses  int
-	listed  bool
-	liveMap string // the map the game last reported
-	inMatch bool   // the game last reported a match (state=I) rather than its lobby (state=J)
+	misses   int
+	listed   bool
+	liveMap  string // the map the game last reported
+	liveMode uint32 // the game mode the game last reported (0: none yet)
+	inMatch  bool   // the game last reported a match (state=I) rather than its lobby (state=J)
 	// travelling: the last answer was from between maps (see DedicatedStatus.travelling)
 	travelling bool
+	// the last answer logged and when (see dedicatedAnswered)
+	lastStatus DedicatedStatus
+	lastLogged time.Time
 }
 
 // dedicatedMap puts the map the game reports in the room's info when it changed, and tells the lobby.
@@ -326,7 +358,12 @@ func (l *Lobby) dedicatedMap(s *dedicatedState) {
 		mapID = s.liveMap
 	}
 	wasInMatch := r.groupInfo[16] == 0
-	if mapID == r.ptInfo.MapID() && s.inMatch == wasInMatch {
+	wasMode := r.ptInfo.GameType()
+	mode := wasMode
+	if s.liveMode != 0 {
+		mode = s.liveMode
+	}
+	if mapID == r.ptInfo.MapID() && s.inMatch == wasInMatch && mode == wasMode {
 		return
 	}
 	info, err := s.blobLive(mapID, s.mapName(mapID), s.inMatch)
@@ -334,8 +371,12 @@ func (l *Lobby) dedicatedMap(s *dedicatedState) {
 		l.Log.Warnf("dedicated room %d: map %q not shown: %v", s.ID, mapID, err)
 		return
 	}
+	info.SetGameType(mode)
 	if mapID != r.ptInfo.MapID() {
 		l.Log.Infof("dedicated room %d: map now %s (%s)", s.ID, mapID, s.mapName(mapID))
+	}
+	if mode != wasMode {
+		l.Log.Infof("dedicated room %d: mode now %s", s.ID, dedicatedModeName(mode))
 	}
 	if s.inMatch != wasInMatch {
 		state := "J (joinable: lobby)"
@@ -492,9 +533,14 @@ func (l *Lobby) probeDedicated(states []*dedicatedState) {
 func (l *Lobby) dedicatedAnswered(s *dedicatedState, st DedicatedStatus, answered bool) {
 	a, _ := s.probeAddr()
 	if answered {
-		l.Log.Debugf("dedicated room %d: probe %s: answered (map %s, mode %s, players %d/%d, state %s)",
-			s.ID, a, st.Map, st.Mode, st.Players, st.Max, st.State)
+		// every 2 s: logged when the answer changes, and once a minute while it doesn't
+		if st != s.lastStatus || time.Since(s.lastLogged) >= time.Minute {
+			s.lastStatus, s.lastLogged = st, time.Now()
+			l.Log.Debugf("dedicated room %d: probe %s: answered (map %s, mode %s, players %d/%d, state %s)",
+				s.ID, a, st.Map, st.Mode, st.Players, st.Max, st.State)
+		}
 	} else {
+		s.lastStatus = DedicatedStatus{}
 		l.Log.Debugf("dedicated room %d: probe %s: no answer (%d in a row)", s.ID, a, s.misses+1)
 	}
 	if answered && st.travelling() {
@@ -520,6 +566,9 @@ func (l *Lobby) dedicatedAnswered(s *dedicatedState, st DedicatedStatus, answere
 		if st.Map != "" {
 			s.liveMap = st.Map
 		}
+		if m := dedicatedMode(st.Mode); m != 0 {
+			s.liveMode = m
+		}
 		switch st.State {
 		case "I":
 			s.inMatch = true
@@ -527,7 +576,7 @@ func (l *Lobby) dedicatedAnswered(s *dedicatedState, st DedicatedStatus, answere
 			s.inMatch = false
 		}
 		if !s.listed {
-			if err := l.openDedicated(&s.Dedicated, s.liveMap, s.inMatch); err != nil {
+			if err := l.openDedicated(&s.Dedicated, s.liveMap, s.inMatch, s.liveMode); err != nil {
 				l.Log.Warnf("dedicated room %d: %s answers, but the room can't open: %v", s.ID, a, err)
 				return
 			}
@@ -554,7 +603,8 @@ func (l *Lobby) dedicatedAnswered(s *dedicatedState, st DedicatedStatus, answere
 // player's room. The room is in the state a player's room is in once its host's game runs (after
 // START_GAME and GAME_READY): a player joining it connects straight to the address in its room info. l.mu
 // is held.
-func (l *Lobby) openDedicated(d *Dedicated, liveMap string, inMatch bool) error {
+// mode, if given and not 0, is the game mode the game reported (else the template's / game_type's).
+func (l *Lobby) openDedicated(d *Dedicated, liveMap string, inMatch bool, mode ...uint32) error {
 	if r := l.findRoom(d.ID); r != nil {
 		return fmt.Errorf("room %d is open already", d.ID)
 	}
@@ -565,6 +615,9 @@ func (l *Lobby) openDedicated(d *Dedicated, liveMap string, inMatch bool) error 
 	info, err := d.blobLive(mapID, mapName, inMatch)
 	if err != nil {
 		return err
+	}
+	if len(mode) > 0 && mode[0] != 0 {
+		info.SetGameType(mode[0])
 	}
 	a, _ := d.addr()
 	r := &room{

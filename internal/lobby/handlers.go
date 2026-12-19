@@ -403,7 +403,7 @@ func (l *Lobby) relayPort(host, viewer *client, port dl.Value) dl.Value {
 	if !ok || !ok2 || n == 0 {
 		return port
 	}
-	if a, ok := l.Relay.PeerAddr(host.IP, l.ownHint(host), viewer.IP); ok {
+	if a, ok := l.peerAddr(host, l.ownHint(host), viewer.IP); ok {
 		return dl.S(strconv.Itoa(int(a.Port())))
 	}
 	return port

@@ -60,7 +60,9 @@ func TestDedicatedTravelKeepsListing(t *testing.T) {
 	// a miss still counts after travel answers (they reset the count, they don't hide misses)
 	cur.Store(travel[0])
 	l.ProbeDedicated(w)
-	l.Probe = func(netip.AddrPort, time.Duration) (lobby.DedicatedStatus, bool) { return lobby.DedicatedStatus{}, false }
+	l.Probe = func(netip.AddrPort, time.Duration) (lobby.DedicatedStatus, bool) {
+		return lobby.DedicatedStatus{}, false
+	}
 	for i := 0; i < lobby.DedicatedMisses; i++ {
 		l.ProbeDedicated(w)
 	}

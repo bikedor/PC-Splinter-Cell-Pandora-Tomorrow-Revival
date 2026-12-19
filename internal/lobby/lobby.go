@@ -71,6 +71,40 @@ type relayAnswered interface {
 	HostAnswered(playerIP, hostIP string, since time.Time) (answered, known bool)
 }
 
+// relaySocketOwners is a Relay that knows whose a real socket is ("" when unknown).
+type relaySocketOwners interface {
+	SocketOwner(real netip.AddrPort) (string, bool)
+}
+
+// relayOwnerReports are the relay's per-player reports for a named player (see relayOwners).
+type relayOwnerReports interface {
+	DescribeFor(name, ip string) string
+	ReadinessFor(name, ip string) (string, string)
+	HostAnsweredFor(name, playerIP, hostIP string, since time.Time) (answered, known bool)
+}
+
+// readiness is the relay's Readiness for the player c, by name when the relay knows owners.
+func (l *Lobby) readiness(rr relayReady, c *client) (string, string) {
+	if ro, ok := l.Relay.(relayOwnerReports); ok && c.username != "" {
+		return ro.ReadinessFor(c.username, c.IP)
+	}
+	return rr.Readiness(c.IP)
+}
+
+// relayOwners is a Relay that knows whose socket is whose, so two players behind one public address
+// (one home) are told apart (see the relay's owners.go).
+type relayOwners interface {
+	PeerAddrFor(name, playerIP string, hint netip.AddrPort, viewerIP string) (netip.AddrPort, bool)
+}
+
+// peerAddr is Relay.PeerAddr for the player c: by its name too when the relay knows owners.
+func (l *Lobby) peerAddr(c *client, hint netip.AddrPort, viewerIP string) (netip.AddrPort, bool) {
+	if ro, ok := l.Relay.(relayOwners); ok && c.username != "" {
+		return ro.PeerAddrFor(c.username, c.IP, hint, viewerIP)
+	}
+	return l.Relay.PeerAddr(c.IP, hint, viewerIP)
+}
+
 // relayDirect is a Relay that knows direct hosts, which are never relayed.
 type relayDirect interface {
 	IsDirect(ip string) bool
@@ -103,6 +137,9 @@ const LeaveAfterStart = 60 * time.Second
 // connections describes a player's relay connections, or "" without a relay.
 func (l *Lobby) connections(c *client) string {
 	if rr, ok := l.Relay.(relayReport); ok {
+		if ro, ok := l.Relay.(relayOwnerReports); ok && c.username != "" {
+			return ro.DescribeFor(c.username, c.IP)
+		}
 		return rr.Describe(c.IP)
 	}
 	return "no relay"
@@ -125,7 +162,7 @@ func (l *Lobby) logConnections(r *room, members []*client) {
 	for _, m := range members {
 		state := ""
 		if ready && m.username != r.master {
-			v, why := rr.Readiness(m.IP)
+			v, why := l.readiness(rr, m)
 			r.ready[m.username] = v
 			if why != "" {
 				v += " (" + why + ")"
@@ -147,7 +184,7 @@ func (l *Lobby) leaveCause(r *room, c *client) string {
 	if !ok || l.directRoom(r) {
 		return ""
 	}
-	now, why := rr.Readiness(c.IP)
+	now, why := l.readiness(rr, c)
 	at := r.ready[c.username]
 	switch {
 	case at == "NOT READY" || now == "NOT READY":
@@ -184,7 +221,16 @@ func (l *Lobby) ptHostHint(host *client, info *pt.RoomInfo) netip.AddrPort {
 	if err != nil {
 		return info.Addr()
 	}
-	if own := netip.AddrPortFrom(ip.Unmap(), info.LocalPort); rs.HasSocket(own) {
+	own := netip.AddrPortFrom(ip.Unmap(), info.LocalPort)
+	if so, ok := l.Relay.(relaySocketOwners); ok {
+		// two players in one home: the socket at the host's address and game port may be the other
+		// player's (only one of their PCs gets the home's public port 8888)
+		if owner, has := so.SocketOwner(own); has && (owner == "" || strings.EqualFold(owner, host.username)) {
+			return own
+		}
+		return info.Addr()
+	}
+	if rs.HasSocket(own) {
 		return own
 	}
 	return info.Addr()
@@ -500,7 +546,7 @@ func (l *Lobby) memberAddrs(subject, viewer *client, groupID int) (string, strin
 		return real, alt
 	}
 	if l.Relay != nil {
-		if a, ok := l.Relay.PeerAddr(subject.IP, l.ownHint(subject), viewer.IP); ok {
+		if a, ok := l.peerAddr(subject, l.ownHint(subject), viewer.IP); ok {
 			return a.Addr().String(), a.Addr().String()
 		}
 		return Placeholder, Placeholder
@@ -533,7 +579,7 @@ func (l *Lobby) playerInfoFor(p *h5.PlayerInfo, owner, viewer *client, groupID i
 		if owner == nil {
 			return p.WithoutAddresses()
 		}
-		a, ok := l.Relay.PeerAddr(owner.IP, netip.AddrPortFrom(p.ExtIP.Addr(), p.ExtIP.Port), viewer.IP)
+		a, ok := l.peerAddr(owner, netip.AddrPortFrom(p.ExtIP.Addr(), p.ExtIP.Port), viewer.IP)
 		if !ok {
 			return p.WithoutAddresses()
 		}
@@ -599,7 +645,7 @@ func (l *Lobby) ptPlayerInfoFor(p *pt.PlayerInfo, data []byte, subject, viewer *
 			if a.Port() == 0 {
 				continue
 			}
-			if ra, ok := l.Relay.PeerAddr(subject.IP, a, viewer.IP); ok {
+			if ra, ok := l.peerAddr(subject, a, viewer.IP); ok {
 				c.Addrs[i] = ra
 				if !any.IsValid() {
 					any = ra
@@ -693,7 +739,7 @@ func (l *Lobby) roomList(r *room, viewer *client) dl.Value {
 		if master != nil && viewer != nil {
 			if master == viewer {
 				ip = r.ip
-			} else if a, ok := l.Relay.PeerAddr(master.IP, netip.AddrPortFrom(r.info.HostIP.Addr(), r.info.HostIP.Port), viewer.IP); ok {
+			} else if a, ok := l.peerAddr(master, netip.AddrPortFrom(r.info.HostIP.Addr(), r.info.HostIP.Port), viewer.IP); ok {
 				ip = a.Addr().String()
 			}
 		}
@@ -718,7 +764,7 @@ func (l *Lobby) relayView(r *room, src *h5.RoomInfo, viewer *client) *h5.RoomInf
 	if master != nil && viewer != nil {
 		if master == viewer {
 			c.HostIP = src.HostIP
-		} else if a, ok := l.Relay.PeerAddr(master.IP, netip.AddrPortFrom(src.HostIP.Addr(), src.HostIP.Port), viewer.IP); ok {
+		} else if a, ok := l.peerAddr(master, netip.AddrPortFrom(src.HostIP.Addr(), src.HostIP.Port), viewer.IP); ok {
 			c.HostIP.IP = a.Addr().As4()
 			c.HostIP.Port = a.Port()
 		}
@@ -737,7 +783,7 @@ func (l *Lobby) ptRoomList(r *room, viewer *client) dl.Value {
 	}
 	ip := Placeholder
 	if viewer != nil {
-		if a, ok := l.Relay.PeerAddr(master.IP, l.ptHostHint(master, r.ptInfo), viewer.IP); ok {
+		if a, ok := l.peerAddr(master, l.ptHostHint(master, r.ptInfo), viewer.IP); ok {
 			ip = a.Addr().String()
 		}
 	}
@@ -751,7 +797,7 @@ func (l *Lobby) ptRelayBlob(r *room, src *pt.RoomInfo, viewer *client) []byte {
 	out := *src
 	out.ClearAddr()
 	if master := l.hostOf(r); master != nil && viewer != nil {
-		if a, ok := l.Relay.PeerAddr(master.IP, l.ptHostHint(master, src), viewer.IP); ok {
+		if a, ok := l.peerAddr(master, l.ptHostHint(master, src), viewer.IP); ok {
 			out.SetAddr(a)
 		}
 	}
@@ -939,7 +985,12 @@ func (l *Lobby) logEarlyLeave(r *room, c *client) {
 	if host == nil {
 		return
 	}
-	answered, known := ra.HostAnswered(c.IP, host.IP, c.joinedAt)
+	answered, known := false, false
+	if ro, ok := l.Relay.(relayOwnerReports); ok && c.username != "" {
+		answered, known = ro.HostAnsweredFor(c.username, c.IP, host.IP, c.joinedAt)
+	} else {
+		answered, known = ra.HostAnswered(c.IP, host.IP, c.joinedAt)
+	}
 	switch {
 	case !known:
 		return
